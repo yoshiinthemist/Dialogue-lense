@@ -1,0 +1,7 @@
+{
+  "scope": "Synthetic regression fixtures only; no phone audio, no model inference",
+  "exit_code": 0,
+  "command": "python3 -m unittest discover -s tools -p test_scout_capture.py -v",
+  "source_sha256": "57df587ce525883156f188dfb402f959b7efebb7b3dab0caecd462f59f4e92b9",
+  "test_source_sha256": "a161c206f2c9dd2d3d95c134a76839fc87c46d2e291437273ad57ec02d3c709a"
+}

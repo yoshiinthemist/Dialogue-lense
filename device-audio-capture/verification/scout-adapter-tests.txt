@@ -1,0 +1,20 @@
+test_180_second_limit_does_not_skip_or_duplicate_samples (test_scout_capture.ScoutTests.test_180_second_limit_does_not_skip_or_duplicate_samples) ... ok
+test_all_zero_even_shorter_than_gap_threshold_has_no_segments (test_scout_capture.ScoutTests.test_all_zero_even_shorter_than_gap_threshold_has_no_segments) ... ok
+test_all_zero_run_has_no_language_or_model_invocation (test_scout_capture.ScoutTests.test_all_zero_run_has_no_language_or_model_invocation) ... ok
+test_changed_executable_is_rejected (test_scout_capture.ScoutTests.test_changed_executable_is_rejected) ... ok
+test_changed_model_is_rejected (test_scout_capture.ScoutTests.test_changed_model_is_rejected) ... ok
+test_exact_long_gaps_keep_original_offsets (test_scout_capture.ScoutTests.test_exact_long_gaps_keep_original_offsets) ... ok
+test_existing_output_is_preserved_without_starting_asr (test_scout_capture.ScoutTests.test_existing_output_is_preserved_without_starting_asr) ... ok
+test_invalid_overlapping_raw_intervals_fail_without_retiming (test_scout_capture.ScoutTests.test_invalid_overlapping_raw_intervals_fail_without_retiming) ... ok
+test_language_routing_never_claims_japanese_translation (test_scout_capture.ScoutTests.test_language_routing_never_claims_japanese_translation) ... ok
+test_offset_mapping_clipping_and_verbatim_text (test_scout_capture.ScoutTests.test_offset_mapping_clipping_and_verbatim_text) ... ok
+test_one_sample_amplitude_and_short_quiet_gap_are_retained (test_scout_capture.ScoutTests.test_one_sample_amplitude_and_short_quiet_gap_are_retained) ... ok
+test_per_segment_auto_language_and_pending_japanese (test_scout_capture.ScoutTests.test_per_segment_auto_language_and_pending_japanese) ... ok
+test_tampered_provenance_pcm_hash_is_rejected (test_scout_capture.ScoutTests.test_tampered_provenance_pcm_hash_is_rejected) ... ok
+test_tampered_wav_is_rejected (test_scout_capture.ScoutTests.test_tampered_wav_is_rejected) ... ok
+test_zero_only_and_outside_cues_are_explicitly_dropped (test_scout_capture.ScoutTests.test_zero_only_and_outside_cues_are_explicitly_dropped) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.371s
+
+OK

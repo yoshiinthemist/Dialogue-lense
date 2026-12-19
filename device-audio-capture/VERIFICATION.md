@@ -5,7 +5,7 @@
 - Package: `com.dialoguelens.capture.experiment`; Android API 29 minimum, target 36; no Internet permission.
 - 28 importer tests passed, including a real local FFmpeg 48-to-16 kHz conversion on synthetic audio.
 - The production Java PCM writer generated a synthetic 30-second WAV/ZIP that the Python importer accepted with 480,000 frames and an unchanged audio SHA-256.
-- No actual phone capture, YouTube speech, playback synchronization, or translation timing has been observed for this new input path.
+- At the time this APK was delivered, no actual phone capture, YouTube speech, playback synchronization, or translation timing had been observed for this new input path. Subsequent device recordings and their results are reviewed separately from this build receipt.
 
 Delivered file: `DialogueLens_Device_Audio_Capture.apk` (224197 bytes).
 

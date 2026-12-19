@@ -43,6 +43,22 @@ This creates `capture_16k.wav`, `source_provenance.json`, and `import_receipt.js
 
 The existing scout accepts the resulting WAV and provenance. Its `preavailable_media` processing clock starts after the imported recording exists. A new end-to-end lead-time claim must include the actual capture, transfer and import delays as well as processing; the earlier 6:22 figure must not be reused for this capture path.
 
+### Recognize the captured language before translating
+
+The original measured runner forces Japanese. Device playback can contain other languages, so use the language-aware capture adapter before assigning a Japanese translation job:
+
+```bash
+python3 tools/scout_capture.py \
+  --input-dir /path/to/new-capture-input \
+  --runtime /path/to/verified-whisper-runtime \
+  --model-manifest /path/to/small_model_manifest.json \
+  --output /path/to/new-recognition-run
+```
+
+The adapter verifies the input and runtime hashes, splits around long spans of **exact digital silence**, and preserves the original capture-relative time offsets. Quiet nonzero samples are retained. Each segment uses automatic language detection, with raw recognition output and actual timings saved for review. This is an exact-silence guard, not a voice-activity detector; nonzero sound can still be music or noise.
+
+English recognition text passes through verbatim because the target language is already English. Japanese output is marked `pending_translation`; other languages are marked `unsupported_language`. A completed recognition result is not proof of word-perfect text or video synchronization. This adapter does not install a translation API, automatically upload phone recordings, or send phone push notifications.
+
 ## Build
 
 This directory is an independent Android project inside the DialogueLens repository. It uses Java platform APIs, AGP 8.10.1, Gradle 8.11.1, Android SDK 36, build tools 35.0.0, and Java 17-compatible source. Android 10/API 29 or newer is required.
@@ -57,7 +73,7 @@ Set `ANDROID_HOME` to the SDK or supply your own untracked `local.properties`. T
 
 ## Verification
 
-The verification directory records the actual build, signature/manifest checks, synthetic PCM writer checks and importer tests performed for the delivered artifact. The Java writer's synthetic ZIP has also been validated by the Python importer. **No phone recording has been observed yet.** Synthetic fixtures are marked and are never presented as capture or performance measurements.
+The verification directory records the actual build, signature/manifest checks, synthetic PCM writer checks and importer tests performed for the delivered artifact. The Java writer's synthetic ZIP has also been validated by the Python importer. Device recordings and their review evidence are kept outside this source repository. Synthetic fixtures are marked and are never presented as capture or performance measurements.
 
 ```bash
 python3 -m unittest discover -s tools -p 'test_import_capture.py' -v
@@ -65,7 +81,13 @@ python3 -m unittest discover -s tools -p 'test_import_capture.py' -v
 
 The standalone JVM test in `app/src/test/java/com/dialoguelens/capture/PcmWavWriterTest.java` has a `main` entry point. Compile it with `PcmWavWriter.java` and `SignalStats.java`, then run it with Java; it does not require an Android emulator or JUnit.
 
-The next device checks cover source playback, permission cancellation/denial, notification Stop, app switching, rotation and interruption. They are still pending, not claimed passes.
+Further device checks cover permission cancellation/denial, notification Stop, rotation and interruption. Each needs its own observed result; this build receipt does not claim those lifecycle checks passed.
+
+Language-routing and exact-silence regression checks can be run with:
+
+```bash
+python3 -m unittest discover -s tools -p 'test_scout_capture.py' -v
+```
 
 ## Android references
 
