@@ -1,0 +1,27 @@
+{
+  "scope": "Build and synthetic validation only; no phone capture observed",
+  "built_at_utc": "2026-12-19T02:17:49.774727+00:00",
+  "artifact": "DialogueLens_Device_Audio_Capture.apk",
+  "sha256": "65464bef7de2aacfd5877ff05522d614ec9127614618a2fb833ffa5fb8c87b8b",
+  "bytes": 224197,
+  "application_id": "com.dialoguelens.capture.experiment",
+  "min_sdk": 29,
+  "target_sdk": 36,
+  "debug_build": true,
+  "build_command": ":app:assembleDebug :app:lintDebug",
+  "build_exit_code": 0,
+  "lint_errors": 0,
+  "lint_warnings": 3,
+  "lint_warning_assessment": [
+    "Pinned compatible Gradle version retained",
+    "Two conservative free-space checks exclude reclaimable app caches"
+  ],
+  "importer_tests_passed": 28,
+  "production_writer_to_importer_fixture": "Passed; explicitly synthetic 30 seconds",
+  "phone_capture_test": "Pending",
+  "checks": {
+    "signature": "Verifies\nVerified using v1 scheme (JAR signing): false\nVerified using v2 scheme (APK Signature Scheme v2): true\nVerified using v3 scheme (APK Signature Scheme v3): false\nVerified using v3.1 scheme (APK Signature Scheme v3.1): false\nVerified using v4 scheme (APK Signature Scheme v4): false\nVerified for SourceStamp: false\nNumber of signers: 1\nSigner #1 certificate DN: C=US, O=Android, CN=Android Debug\nSigner #1 certificate SHA-256 digest: 4ac40bfe1a80c216bc45178db02a471ea734f2b2fd4565235d04ef02c5ada64d\nSigner #1 certificate SHA-1 digest: 0c240f2a8a6bcafab3101060d153bbf2327635f5\nSigner #1 certificate MD5 digest: c2c0d433a4d190278e3348cbf2dd6ef5\nSigner #1 key algorithm: RSA\nSigner #1 key size (bits): 2048\nSigner #1 public key SHA-256 digest: 77c4e65205987e3f1c7836028d2583fb32573e6b6fc1280cace5f732a65d20ad\nSigner #1 public key SHA-1 digest: e9f3c4d9e470933ad0b3b4b63803ceff3e5f1ef8\nSigner #1 public key MD5 digest: 8ea85276b6e33b965272bd4ae30be977\n",
+    "badging": "package: name='com.dialoguelens.capture.experiment' versionCode='1' versionName='0.1-capture-test-debug' platformBuildVersionName='16' platformBuildVersionCode='36' compileSdkVersion='36' compileSdkVersionCodename='16'\nsdkVersion:'29'\ntargetSdkVersion:'36'\nuses-permission: name='android.permission.RECORD_AUDIO'\nuses-permission: name='android.permission.POST_NOTIFICATIONS'\nuses-permission: name='android.permission.FOREGROUND_SERVICE'\nuses-permission: name='android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION'\napplication-label:'DialogueLens Capture'\napplication-icon-160:'res/drawable/ic_capture.xml'\napplication: label='DialogueLens Capture' icon='res/drawable/ic_capture.xml'\napplication-debuggable\nlaunchable-activity: name='com.dialoguelens.capture.MainActivity'  label='' icon=''\nfeature-group: label=''\n  uses-feature: name='android.hardware.faketouch'\n  uses-implied-feature: name='android.hardware.faketouch' reason='default feature for all apps'\n  uses-feature: name='android.hardware.microphone'\n  uses-implied-feature: name='android.hardware.microphone' reason='requested android.permission.RECORD_AUDIO permission'\nmain\nother-services\nsupports-screens: 'small' 'normal' 'large' 'xlarge'\nsupports-any-density: 'true'\nlocales: '--_--'\ndensities: '160'\n",
+    "permissions": "package: com.dialoguelens.capture.experiment\nuses-permission: name='android.permission.RECORD_AUDIO'\nuses-permission: name='android.permission.POST_NOTIFICATIONS'\nuses-permission: name='android.permission.FOREGROUND_SERVICE'\nuses-permission: name='android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION'\n"
+  }
+}

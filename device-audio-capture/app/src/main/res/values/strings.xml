@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DialogueLens Capture</string>
+    <string name="intro">Record eligible playback audio. The microphone is never used.</string>
+    <string name="source_label">Audio source</string>
+    <string name="duration_label">Stop automatically after</string>
+    <string-array name="source_choices">
+        <item>YouTube</item>
+        <item>Chrome</item>
+        <item>All eligible media apps</item>
+    </string-array>
+    <string-array name="duration_choices">
+        <item>30 seconds · quick check</item>
+        <item>3 minutes · default</item>
+        <item>10 minutes</item>
+    </string-array>
+    <string name="scope_youtube">Scope: eligible media/game audio from YouTube only.</string>
+    <string name="scope_chrome">Scope: eligible media/game audio from Chrome only. Other browsers are excluded.</string>
+    <string name="scope_all">Broad scope: eligible media/game audio from any app in this Android profile. Other playing apps may be included.</string>
+    <string name="source_unavailable">%1$s is not available in this Android profile. Choose another source, or install/enable the app yourself.</string>
+    <string name="source_open_failed">Android could not open %1$s. Check that the app is installed and enabled in this profile.</string>
+    <string name="start_capture">Start capture</string>
+    <string name="stop_capture">Stop capture</string>
+    <string name="stopping_capture">Stopping…</string>
+    <string name="cancel_setup">Cancel setup</string>
+    <string name="open_youtube">Open YouTube</string>
+    <string name="open_chrome">Open Chrome</string>
+    <string name="source_launch_hint">After capture starts, open the source app and play an unmuted video. Return here to check the signal or stop.</string>
+    <string name="save_zip">Save capture ZIP</string>
+    <string name="saving_zip">Saving ZIP…</string>
+    <string name="save_hint">Save is available after capture stops. The ZIP contains WAV audio and capture details.</string>
+    <string name="local_storage">Recordings stay in app storage until you choose a save destination. Starting a new capture selects a new latest session.</string>
+    <string name="permissions_info">Android requires audio permission and a new screen/audio sharing consent for each capture. This experiment saves audio only.</string>
+    <string name="limits_info">Timeline: time since capture began, not the video’s playhead. This experiment does not translate or obtain future audio.</string>
+    <string name="compatibility_info">Some apps or videos restrict playback capture. Silence alone cannot tell us whether capture was blocked.</string>
+    <string name="status_loading">Checking saved capture…</string>
+    <string name="status_ready">Ready to record</string>
+    <string name="status_capturing">Capturing playback audio</string>
+    <string name="status_starting">Starting capture…</string>
+    <string name="status_permission">Waiting for Android permission</string>
+    <string name="status_completed">Capture finished</string>
+    <string name="status_stopped">Capture stopped</string>
+    <string name="status_error">Capture ended with an error</string>
+    <string name="status_interrupted">Capture interrupted</string>
+    <string name="status_ready_detail">Choose a source and duration, then press Start capture.</string>
+    <string name="status_starting_detail">Waiting for the foreground recording service.</string>
+    <string name="status_permission_detail">Approve Android’s prompt to continue, or cancel it to leave recording off.</string>
+    <string name="capture_time">Capture time</string>
+    <string name="signal_label">Audio level</string>
+    <string name="signal_ready">The signal meter appears when capture starts.</string>
+    <string name="signal_present">Audio signal detected. This does not confirm speech.</string>
+    <string name="signal_paused">No signal right now. Audio was detected earlier.</string>
+    <string name="signal_none">No signal detected yet. Check playback and volume in the source app.</string>
+    <string name="signal_finished">The recording contains detected audio. Speech has not been checked.</string>
+    <string name="signal_silent">No audio signal was detected. Saved chunks may contain silence.</string>
+    <string name="signal_no_frames">No audio frames were saved.</string>
+    <string name="setup_cancelled">Setup cancelled. No new capture was started.</string>
+    <string name="audio_denied">Audio permission was denied. Android requires it for internal playback capture. The microphone is never selected.</string>
+    <string name="open_settings">Open app permission settings</string>
+    <string name="settings_failed">Android could not open app settings. Open this app’s permissions from Android Settings.</string>
+    <string name="projection_cancelled">Android sharing consent was cancelled. No new capture was started.</string>
+    <string name="projection_failed">Android could not open the sharing consent prompt. Try Start capture again.</string>
+    <string name="service_start_failed">Capture could not start. %1$s</string>
+    <string name="service_start_timeout">Capture did not start. Press Start capture to request fresh Android consent.</string>
+    <string name="stop_failed">Android could not send the stop request. Use the capture notification or Android’s active apps controls.</string>
+    <string name="notification_optional">Notifications are optional. Capture still works when they are denied; return here to stop it.</string>
+    <string name="status_read_failed">Saved capture status could not be read. Reopen the app to try again.</string>
+    <string name="save_picker_failed">Android could not open a save destination. Your capture is still in app storage.</string>
+    <string name="save_cancelled">Save cancelled. Your capture is still in app storage.</string>
+    <string name="save_done">Capture ZIP saved to your chosen destination.</string>
+    <string name="save_failed">ZIP could not be saved: %1$s. The original capture remains in app storage.</string>
+    <string name="save_interrupted">The previous save was interrupted. Save the capture ZIP again; a partial file may remain at the earlier destination.</string>
+</resources>

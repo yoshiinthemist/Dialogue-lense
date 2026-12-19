@@ -1,0 +1,30 @@
+{
+  "scope": "Synthetic JVM production-writer fixture through Python scout importer; not a phone capture",
+  "importer_exit_code": 0,
+  "receipt": {
+    "schema": "dialoguelens-capture-import-receipt-v1",
+    "status": "imported",
+    "session_id": "00000000-0000-4000-8000-000000000001",
+    "capture_status": "completed",
+    "capture_complete": true,
+    "synthetic_fixture": true,
+    "evidence_scope": "synthetic_format_fixture",
+    "forensic_silence_override": false,
+    "source_archive_sha256": "18959e869ed9f19a676bb59784f627f991d6143d7aaa9a311707e8d2595d3bcb",
+    "source_sample_rate_hz": 16000,
+    "source_frame_count": 480000,
+    "chunk_count": 1,
+    "output_sample_rate_hz": 16000,
+    "output_frame_count": 480000,
+    "duration_seconds": 30.0,
+    "audio_sha256": "f8584506c94574a4c931ed19b816edaa0c185a1e12eb91f3952651e87bde0a84",
+    "audio_file": "capture_16k.wav",
+    "provenance_file": "source_provenance.json",
+    "media_timeline": {
+      "kind": "capture_relative_unanchored"
+    },
+    "warnings": [
+      "Explicitly synthetic fixture; it is not evidence of a successful phone capture."
+    ]
+  }
+}

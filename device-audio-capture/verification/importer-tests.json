@@ -1,0 +1,5 @@
+{
+  "exit_code": 0,
+  "scope": "Synthetic format and corruption fixtures; no phone capture or ASR performed",
+  "command": "python3 -m unittest discover -s tools -p test_import_capture.py -v"
+}

@@ -1,0 +1,2 @@
+PASS: synthetic JVM WAV/statistics checks (no device capture performed)
+Synthetic writer ZIP created for cross-boundary importer test; not a device capture.
