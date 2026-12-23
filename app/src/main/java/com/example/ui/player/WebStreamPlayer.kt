@@ -47,10 +47,12 @@ class WebStreamSessionHolder {
     internal var webView: WebView? = null
     internal var loadedSeedUrl: String? = null
     internal var bridgeReady by mutableStateOf(false)
+    internal var bridgeDocumentGeneration: Long = 0L
     internal var lastHandledPlaySeq: Int = 0
     internal var lastHandledSeekSeq: Int = 0
     internal var lastHandledNavSeq: Int = 0
     internal var isolateVideoInViewport: Boolean = true
+    internal var desiredMuted: Boolean = false
     internal var lastSniffedMediaUrl: String = ""
     internal var lastSniffedHeaderCount: Int = 0
 
@@ -141,6 +143,7 @@ fun WebStreamPlayer(
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val effectiveMuted = isMuted || isScoutInstance
+    holder.desiredMuted = effectiveMuted
 
     if (autoDisposeOnLeave) {
         DisposableEffect(holder) {
@@ -532,8 +535,9 @@ private fun createGuardedWebView(
             }
         }
 
-        fun injectGuardScript(view: WebView?) {
+        fun injectGuardScript(view: WebView?, onInjected: (() -> Unit)? = null) {
             if (view == null) return
+            val documentGeneration = holder.bridgeDocumentGeneration
             val seedDomain = WebNavigationGuard.registrableDomain(
                 WebNavigationGuard.extractHost(seedUrlProvider())
             )
@@ -542,8 +546,13 @@ private fun createGuardedWebView(
                     isScoutInstance = isScoutInstance,
                     seedDomain = seedDomain,
                     initialIsolate = holder.isolateVideoInViewport,
+                    initialMuted = holder.desiredMuted,
                 ),
-                null,
+                {
+                    if (view === holder.webView && documentGeneration == holder.bridgeDocumentGeneration) {
+                        onInjected?.invoke()
+                    }
+                },
             )
         }
 
@@ -675,6 +684,8 @@ private fun createGuardedWebView(
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                holder.bridgeReady = false
+                holder.bridgeDocumentGeneration += 1
                 val cleanUrl = url.orEmpty()
                 val host = WebNavigationGuard.extractHost(cleanUrl)
                 val allowed = holder.activeAllowedHostsSnapshot()
@@ -750,8 +761,7 @@ private fun createGuardedWebView(
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                injectGuardScript(view)
-                holder.bridgeReady = true
+                injectGuardScript(view) { holder.bridgeReady = true }
                 val cleanUrl = url.orEmpty()
                 val host = WebNavigationGuard.extractHost(cleanUrl)
                 mainHandler.post {
@@ -774,6 +784,7 @@ private fun buildWebStreamHookScript(
     isScoutInstance: Boolean,
     seedDomain: String,
     initialIsolate: Boolean,
+    initialMuted: Boolean,
 ): String {
     val safeSeedDomain = seedDomain.replace("'", "")
     return """
@@ -781,13 +792,15 @@ private fun buildWebStreamHookScript(
   var isScout = ${if (isScoutInstance) "true" else "false"};
   var seedDomain = '$safeSeedDomain';
   window.__dlIsolateVideo = ${if (initialIsolate) "true" else "false"};
+  window.__dlDesiredMuted = ${if (initialMuted || isScoutInstance) "true" else "false"};
   if (window.__dlWebHookInstalled) {
+    if (window.dlWebSetMuted) window.dlWebSetMuted(window.__dlDesiredMuted);
     if (window.dlSetVideoIsolation) window.dlSetVideoIsolation(window.__dlIsolateVideo);
     if (window.__dlScanTracks) window.__dlScanTracks();
     return;
   }
   window.__dlWebHookInstalled = true;
-  window.__dlHookVersion = 3;
+  window.__dlHookVersion = 4;
   window.__dlLastTrackSig = '';
   window.__dlLastDirectSrc = '';
   window.__dlLastMetaSig = '';
@@ -795,6 +808,8 @@ private fun buildWebStreamHookScript(
   window.__dlPlayGraceUntil = 0;
   window.__dlAudioCapStarted = false;
   window.__dlIsolatedTarget = null;
+  window.__dlIsolatedMedia = null;
+  window.__dlAudioTarget = null;
 
   function notifyPopupBlocked(url) {
     try {
@@ -925,9 +940,10 @@ private fun buildWebStreamHookScript(
       '.dl-isolated-stage { position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; ' +
       'width: 100vw !important; height: 100vh !important; min-width: 100vw !important; min-height: 100vh !important; ' +
       'max-width: 100vw !important; max-height: 100vh !important; margin: 0 !important; padding: 0 !important; ' +
-      'background: #000 !important; z-index: 2147483000 !important; display: flex !important; align-items: center !important; justify-content: center !important; } ' +
-      '.dl-isolated-stage video, video.dl-isolated-stage { position: relative !important; width: 100% !important; height: 100% !important; ' +
+      'background: #000 !important; z-index: 2147483000 !important; display: block !important; } ' +
+      '.dl-isolated-stage video { width: 100% !important; height: 100% !important; ' +
       'max-width: 100vw !important; max-height: 100vh !important; object-fit: contain !important; margin: auto !important; background: #000 !important; } ' +
+      'video.dl-isolated-stage { object-fit: contain !important; } ' +
       '.dl-isolated-stage iframe, iframe.dl-isolated-stage { width: 100vw !important; height: 100vh !important; border: 0 !important; }';
     (document.head || document.documentElement).appendChild(style);
   }
@@ -940,13 +956,15 @@ private fun buildWebStreamHookScript(
       document.querySelectorAll('.dl-isolated-hidden').forEach(function(n) { n.classList.remove('dl-isolated-hidden'); });
       document.querySelectorAll('.dl-isolated-ancestor').forEach(function(n) { n.classList.remove('dl-isolated-ancestor'); });
       window.__dlIsolatedTarget = null;
+      window.__dlIsolatedMedia = null;
     } catch (e) {}
   }
 
   function resolvePlayerWrapper(mediaEl) {
     if (!mediaEl) return null;
-    // In Scout PiP, keep strict frame around the video element itself (or immediate wrapper with exact same size)
-    if (isScout) {
+    // Only keep a site's custom controls when their player root has the same boundary as the video.
+    // A compact page container can also hold server selectors and must not become the video stage.
+    if (isScout || (mediaEl.tagName || '').toLowerCase() === 'iframe') {
       return mediaEl;
     }
     var vRect = mediaEl.getBoundingClientRect();
@@ -957,15 +975,14 @@ private fun buildWebStreamHookScript(
       if (tag === 'main' || tag === 'body' || tag === 'article' || tag === 'section') break;
       var cls = ((cur.className || '') + ' ' + (cur.id || '')).toLowerCase();
       var r = cur.getBoundingClientRect();
-      var compactWrap = r.width > 0 && r.height > 0 &&
-        r.height <= Math.max(vRect.height * 1.42 + 84, 220) &&
-        r.width <= (window.innerWidth || 1000) + 32;
+      var sameBoundary = vRect.width > 0 && vRect.height > 0 && r.width > 0 && r.height > 0 &&
+        Math.abs(r.left - vRect.left) <= 4 && Math.abs(r.top - vRect.top) <= 4 &&
+        Math.abs(r.width - vRect.width) <= 8 && Math.abs(r.height - vRect.height) <= 8;
       var looksLikePlayer = cls.indexOf('player') >= 0 || cls.indexOf('vjs') >= 0 ||
         cls.indexOf('plyr') >= 0 || cls.indexOf('jw') >= 0 || cls.indexOf('video-wrap') >= 0;
-      if (compactWrap && (looksLikePlayer || cur.children.length <= 4)) {
+      if (!sameBoundary) break;
+      if (looksLikePlayer && cur.querySelectorAll('video, iframe').length === 1) {
         best = cur;
-      } else if (!compactWrap) {
-        break;
       }
       cur = cur.parentElement;
     }
@@ -990,11 +1007,15 @@ private fun buildWebStreamHookScript(
           } catch (err) {}
         }
       }
+      var existing = window.__dlIsolatedTarget;
+      if (window.__dlIsolatedMedia === mediaEl && existing && existing.isConnected &&
+          (existing === mediaEl || existing.contains(mediaEl)) && existing.classList.contains('dl-isolated-stage')) return;
+      // Choose from the original page layout once per media element, never from our own resized result.
+      clearVideoIsolation();
       var stage = resolvePlayerWrapper(mediaEl);
       if (!stage) return;
-      if (window.__dlIsolatedTarget === stage && stage.classList.contains('dl-isolated-stage')) return;
-      clearVideoIsolation();
       window.__dlIsolatedTarget = stage;
+      window.__dlIsolatedMedia = mediaEl;
       if (document.documentElement) document.documentElement.classList.add('dl-isolated-root');
       if (document.body) document.body.classList.add('dl-isolated-root');
       stage.classList.add('dl-isolated-stage');
@@ -1282,6 +1303,38 @@ private fun buildWebStreamHookScript(
     }
   }
 
+  function applyDesiredAudioState(v) {
+    if (!v) return;
+    var muted = isScout || !!window.__dlDesiredMuted;
+    var volume = isScout ? 0 : 1;
+    try {
+      // The Viewer uses the phone's media volume. A site's saved zero gain must not defeat Unmute.
+      // defaultMuted reflects the HTML muted attribute, which can otherwise restore a stale default.
+      if (muted && !v.muted) v.muted = true;
+      if (v.volume !== volume) v.volume = volume;
+      if (v.defaultMuted !== muted) v.defaultMuted = muted;
+      if (v.muted !== muted) v.muted = muted;
+    } catch (e) {}
+  }
+
+  function bindAudioTarget(v) {
+    if (window.__dlAudioTarget === v) return;
+    var events = ['volumechange', 'loadedmetadata', 'play', 'emptied'];
+    var previous = window.__dlAudioTarget;
+    var previousHandler = window.__dlAudioPolicyHandler;
+    if (previous && previousHandler) {
+      events.forEach(function(name) { previous.removeEventListener(name, previousHandler); });
+    }
+    window.__dlAudioTarget = v;
+    window.__dlAudioPolicyHandler = null;
+    if (!v) return;
+    var handler = function() {
+      if (window.__dlAudioTarget === v) applyDesiredAudioState(v);
+    };
+    window.__dlAudioPolicyHandler = handler;
+    events.forEach(function(name) { v.addEventListener(name, handler); });
+  }
+
   function syncCycle() {
     injectBaseStyles();
     reportPageMetadata();
@@ -1292,12 +1345,10 @@ private fun buildWebStreamHookScript(
     if (window.__dlIsolateVideo && (v || fallbackFrame)) {
       applyVideoIsolation(v || fallbackFrame);
     }
+    bindAudioTarget(v);
+    applyDesiredAudioState(v);
     if (!v || !window.DialogueLensWeb) return;
     neutralizeClickShields(v);
-    if (isScout) {
-      v.muted = true;
-      v.volume = 0;
-    }
     var curMs = Math.round((v.currentTime || 0) * 1000);
     var durMs = (isFinite(v.duration) && v.duration > 0) ? Math.round(v.duration * 1000) : 0;
     var playing = (!v.paused && !v.ended) || (Date.now() < window.__dlPlayGraceUntil && !v.ended);
@@ -1319,7 +1370,8 @@ private fun buildWebStreamHookScript(
     window.__dlPlayGraceUntil = Date.now() + 2000;
     var v = findPrimaryVideo();
     if (v) {
-      if (isScout) { v.muted = true; v.volume = 0; }
+      bindAudioTarget(v);
+      applyDesiredAudioState(v);
       if (v.play) {
         var p = v.play();
         if (p && p.catch) p.catch(function() {});
@@ -1331,14 +1383,17 @@ private fun buildWebStreamHookScript(
     var v = findPrimaryVideo();
     if (v && v.pause) v.pause();
   };
-  window.dlWebMute = function() { var v = findPrimaryVideo(); if (v) v.muted = true; };
-  window.dlWebUnmute = function() {
-    if (isScout) return;
+  window.dlWebSetMuted = function(muted) {
+    window.__dlDesiredMuted = isScout || !!muted;
     var v = findPrimaryVideo();
-    if (v) v.muted = false;
+    bindAudioTarget(v);
+    applyDesiredAudioState(v);
   };
+  window.dlWebMute = function() { window.dlWebSetMuted(true); };
+  window.dlWebUnmute = function() { window.dlWebSetMuted(false); };
   window.dlWebRate = function(r) { var v = findPrimaryVideo(); if (v) v.playbackRate = r; };
   window.dlWebSeek = function(sec) { var v = findPrimaryVideo(); if (v) v.currentTime = sec; };
+  syncCycle();
 })();
 """.trimIndent()
 }
