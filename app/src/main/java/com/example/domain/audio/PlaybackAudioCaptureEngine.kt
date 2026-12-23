@@ -67,6 +67,10 @@ object PlaybackAudioCaptureCoordinator {
     private var activeStopServiceCallback: (() -> Unit)? = null
     private val stopRequested = AtomicBoolean(false)
 
+    fun matchesPlaybackTarget(mediaId: String): Boolean =
+        mediaId.isNotBlank() && latestClock.videoId == mediaId &&
+            PlaybackCaptureTarget.supportsSpeed(latestClock.playbackSpeed)
+
     fun updatePlaybackClock(observation: PlaybackClockObservation) {
         latestClock = observation
         val currentStatus = _state.value.status
@@ -90,17 +94,18 @@ object PlaybackAudioCaptureCoordinator {
             _state.update {
                 it.copy(
                     status = nextStatus,
-                    activeVideoId = observation.videoId.ifBlank { it.activeVideoId },
+                    activeVideoId = observation.videoId,
                     currentBufferFillMs = assembler.bufferedDurationMs,
                     statusMessage = nextMessage,
                 )
             }
-        } else if (observation.videoId.isNotBlank()) {
+        } else {
             _state.update { it.copy(activeVideoId = observation.videoId) }
         }
     }
 
     fun setUidFilterMode(mode: CaptureUidFilterMode) {
+        if (_state.value.isCaptureActive) return
         assembler.uidFilterMode = mode
         _state.update { it.copy(uidFilterMode = mode) }
     }
@@ -400,7 +405,10 @@ object PlaybackAudioCaptureCoordinator {
                 val clock = latestClock
                 val (rms, peak) = CaptureSliceAssembler.computePcmRmsAndPeak(readChunk, readBytes)
 
-                val isPlayingAudioExpected = clock.isPlaying && !clock.isAdPlaying && !clock.isMuted && clock.videoId.isNotBlank()
+                val hasCurrentClock = clock.videoId.isNotBlank() && clock.isFreshAt(nowWallMs)
+                val hasSupportedSpeed = PlaybackCaptureTarget.supportsSpeed(clock.playbackSpeed)
+                val isPlayingAudioExpected = hasCurrentClock && hasSupportedSpeed &&
+                    clock.isPlaying && !clock.isAdPlaying && !clock.isMuted
                 if (isPlayingAudioExpected &&
                     rms < CaptureSliceAssembler.DEFAULT_SILENCE_RMS_THRESHOLD &&
                     peak < CaptureSliceAssembler.DEFAULT_SILENCE_PEAK_THRESHOLD
@@ -423,24 +431,26 @@ object PlaybackAudioCaptureCoordinator {
                 if (nowWallMs - lastUiPublishWallMs >= 160L || event != null) {
                     lastUiPublishWallMs = nowWallMs
                     val nextStatus = when {
-                        clock.isAdPlaying || !clock.isPlaying -> PlaybackCaptureStatus.PAUSED_OR_AD
+                        !hasCurrentClock || !hasSupportedSpeed || clock.isAdPlaying || !clock.isPlaying -> PlaybackCaptureStatus.PAUSED_OR_AD
                         clock.isMuted || sustainedSilence -> PlaybackCaptureStatus.SILENT_WARNING
                         else -> PlaybackCaptureStatus.LISTENING
                     }
                     val fillSec = (assembler.bufferedDurationMs / 1000L).toInt()
                     val targetSec = _state.value.sliceDurationSec
                     val statusMsg = when {
+                        !hasCurrentClock -> "Waiting for a current video playback clock"
+                        !hasSupportedSpeed -> "Set playback speed to 1× to capture audio"
                         clock.isAdPlaying -> "Paused capture during ad break"
                         !clock.isPlaying -> "Playback paused — waiting for audio"
-                        clock.isMuted -> "Player muted — unmute YouTube to capture voice"
+                        clock.isMuted -> "Player muted — unmute video to capture voice"
                         sustainedSilence ->
-                            "Zero/silent PCM detected — unmute video or switch UID Filter to All Media"
+                            "No capturable audio detected — check player mute and capture permissions; stop capture before changing the audio source filter"
                         else -> "Listening (${fillSec}s / ${targetSec}s) · live 1x audio"
                     }
                     _state.update {
                         it.copy(
                             status = nextStatus,
-                            activeVideoId = clock.videoId.ifBlank { it.activeVideoId },
+                            activeVideoId = clock.videoId,
                             currentBufferFillMs = assembler.bufferedDurationMs,
                             liveRmsLevel = rms,
                             livePeakLevel = peak,

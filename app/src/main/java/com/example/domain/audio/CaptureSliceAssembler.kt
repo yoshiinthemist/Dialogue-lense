@@ -65,7 +65,18 @@ class CaptureSliceAssembler(
         clock: PlaybackClockObservation,
         nowWallMs: Long = System.currentTimeMillis(),
     ): SliceAssemblyEvent? {
-        if (byteCount <= 0 || clock.videoId.isBlank()) return null
+        if (byteCount <= 0) return null
+        if (clock.videoId.isBlank() || !clock.isFreshAt(nowWallMs)) {
+            lastAcceptedClock = null
+            pausedAtWallMs = null
+            return discardPartial("stale_player_clock")
+        }
+
+        if (!PlaybackCaptureTarget.supportsSpeed(clock.playbackSpeed)) {
+            lastAcceptedClock = null
+            pausedAtWallMs = null
+            return discardPartial("unsupported_playback_speed")
+        }
 
         // Never capture ad audio into the video's transcript stream.
         if (clock.isAdPlaying) {

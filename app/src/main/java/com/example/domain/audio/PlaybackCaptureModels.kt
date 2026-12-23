@@ -26,7 +26,14 @@ data class PlaybackClockObservation(
     val isAdPlaying: Boolean,
     val playbackSpeed: Float = 1.0f,
     val observedAtWallMs: Long = System.currentTimeMillis(),
-)
+) {
+    fun isFreshAt(nowWallMs: Long): Boolean =
+        (nowWallMs - observedAtWallMs).coerceAtLeast(0L) <= MAX_CLOCK_AGE_MS
+
+    companion object {
+        const val MAX_CLOCK_AGE_MS = 2_500L
+    }
+}
 
 data class CaptureStageMetrics(
     val captureSpanMs: Long = 0L,

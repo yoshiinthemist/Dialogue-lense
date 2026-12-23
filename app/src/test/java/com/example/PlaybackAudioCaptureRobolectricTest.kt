@@ -16,6 +16,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
@@ -121,6 +122,8 @@ class PlaybackAudioCaptureRobolectricTest {
         vm.dismissAudioCaptureConsentSheet()
         assertFalse(vm.uiState.value.showAudioCaptureConsentSheet)
 
+        vm.openAudioCaptureConsentSheet()
+        assertTrue(vm.confirmAudioCaptureConsent())
         vm.onMediaProjectionConsentResult(Activity.RESULT_CANCELED, Intent())
         assertEquals(
             PlaybackCaptureStatus.PERMISSION_DENIED,
@@ -222,7 +225,7 @@ class PlaybackAudioCaptureRobolectricTest {
         composeRule.onNodeWithTag("diagnostics_capture_toggle_button").assertIsDisplayed()
         composeRule.onNodeWithTag("uid_filter_same_app_chip").assertIsDisplayed()
         composeRule.onNodeWithTag("uid_filter_all_media_chip").assertIsDisplayed()
-        composeRule.onNodeWithTag("slice_window_15s_chip").assertIsDisplayed()
+        composeRule.onNodeWithTag("slice_window_15s_chip").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("studio_diagnostics_list")
             .performScrollToNode(hasTestTag("youtube_audio_capture_artifact_card"))
         composeRule.onNodeWithTag("latest_captured_artifact_box").assertIsDisplayed()

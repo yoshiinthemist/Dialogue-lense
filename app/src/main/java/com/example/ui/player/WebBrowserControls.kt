@@ -106,7 +106,8 @@ fun WebBrowserControlStrip(
         seedUrl.isNotBlank() &&
         WebNavigationGuard.registrableDomain(viewerNav.currentHost) != WebNavigationGuard.registrableDomain(seedHost)
     val scoutNeedsAttention = dualInstanceEnabled &&
-        (scoutNav.isAdRedirectSuspected || (!scoutNav.hasActiveVideo && scoutTimeMs <= 500L))
+        (scoutNav.playbackDiagnostic.isNotBlank() || scoutNav.isAdRedirectSuspected ||
+            (!scoutNav.hasActiveVideo && scoutTimeMs <= 500L))
 
     Column(
         modifier = modifier
@@ -311,6 +312,17 @@ fun WebBrowserControlStrip(
             }
         }
 
+        if (viewerNav.playbackDiagnostic.isNotBlank()) {
+            Text(
+                text = viewerNav.playbackDiagnostic,
+                style = MaterialTheme.typography.bodySmall,
+                color = LensAmber,
+                modifier = Modifier
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .testTag("web_playback_diagnostic"),
+            )
+        }
+
         AnimatedVisibility(visible = !viewerNav.lastBlockedUrl.isNullOrBlank()) {
             Surface(
                 color = CinemaElevated,
@@ -390,6 +402,8 @@ fun ScoutBrowserInspectorModal(
     onDismiss: () -> Unit,
 ) {
     var isMaximized by remember { mutableStateOf(false) }
+    val scoutVideoDetected = scoutNav.hasActiveVideo && !scoutNav.isAdRedirectSuspected &&
+        scoutNav.playbackDiagnostic.isBlank()
     val widthFraction by animateFloatAsState(
         targetValue = if (isMaximized) 0.99f else 0.94f,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
@@ -487,7 +501,7 @@ fun ScoutBrowserInspectorModal(
 
                     // Compact status ribbon
                     Surface(
-                        color = if (scoutNav.hasActiveVideo && !scoutNav.isAdRedirectSuspected) {
+                        color = if (scoutVideoDetected) {
                             CinemaSurfaceHigh
                         } else {
                             LensAmberContainer
@@ -495,7 +509,7 @@ fun ScoutBrowserInspectorModal(
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(
                             1.dp,
-                            if (scoutNav.hasActiveVideo && !scoutNav.isAdRedirectSuspected) {
+                            if (scoutVideoDetected) {
                                 LensMint.copy(alpha = 0.6f)
                             } else {
                                 LensAmber.copy(alpha = 0.7f)
@@ -510,21 +524,22 @@ fun ScoutBrowserInspectorModal(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Icon(
-                                imageVector = if (scoutNav.hasActiveVideo && !scoutNav.isAdRedirectSuspected) {
+                                imageVector = if (scoutVideoDetected) {
                                     Icons.Filled.CheckCircle
                                 } else {
                                     Icons.Filled.WarningAmber
                                 },
                                 contentDescription = null,
-                                tint = if (scoutNav.hasActiveVideo && !scoutNav.isAdRedirectSuspected) LensMint else LensAmber,
+                                tint = if (scoutVideoDetected) LensMint else LensAmber,
                                 modifier = Modifier.size(16.dp),
                             )
                             Text(
                                 text = when {
+                                    scoutNav.playbackDiagnostic.isNotBlank() -> scoutNav.playbackDiagnostic
                                     scoutNav.isAdRedirectSuspected ->
                                         "Scout hit an ad or redirect — clear it below, go Back, or Match Viewer."
                                     scoutNav.hasActiveVideo ->
-                                        "Video locked @ ${SubtitleParser.formatCompactTime(scoutTimeMs)} — streaming ahead quietly."
+                                        "Video found @ ${SubtitleParser.formatCompactTime(scoutTimeMs)}. Playback and caption readiness are checked separately."
                                     else ->
                                         "No active <video> yet — clear ads, log in, tap Play, or Match Viewer."
                                 },
