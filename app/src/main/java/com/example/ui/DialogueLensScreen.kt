@@ -168,6 +168,7 @@ import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.domain.audio.PlaybackCaptureState
 import com.example.domain.audio.PlaybackCaptureStatus
+import com.example.domain.audio.PlaybackCaptureTarget
 import com.example.ui.theme.NonSpeakerBubbleWhite
 import com.example.ui.theme.SpeakerAccentPalette
 import com.example.ui.theme.UnknownSpeakerGray
@@ -1249,8 +1250,8 @@ fun DialogueLensScreen(
                                             showDrawerTriggers = false,
                                         )
 
-                                        if (state.project.videoSource.kind == VideoSourceKind.YOUTUBE_COMPLIANT) {
-                                            YouTubeAudioCaptureBar(
+                                        if (PlaybackCaptureTarget.supports(state.project.videoSource.kind)) {
+                                            PlaybackAudioCaptureBar(
                                                 captureState = state.playbackCaptureState,
                                                 isPlayerMuted = state.isMuted,
                                                 onStartCapture = viewModel::openAudioCaptureConsentSheet,
@@ -1488,8 +1489,8 @@ fun DialogueLensScreen(
                                         onInspectHealBeacon = viewModel::inspectHealBeacon,
                                     )
 
-                                    if (state.project.videoSource.kind == VideoSourceKind.YOUTUBE_COMPLIANT) {
-                                        YouTubeAudioCaptureBar(
+                                    if (PlaybackCaptureTarget.supports(state.project.videoSource.kind)) {
+                                        PlaybackAudioCaptureBar(
                                             captureState = state.playbackCaptureState,
                                             isPlayerMuted = state.isMuted,
                                             onStartCapture = viewModel::openAudioCaptureConsentSheet,
@@ -1811,8 +1812,9 @@ fun DialogueLensScreen(
             isPlayerMuted = state.isMuted,
             onDismiss = viewModel::dismissAudioCaptureConsentSheet,
             onConfirmConsent = {
-                viewModel.dismissAudioCaptureConsentSheet()
-                beginAudioCaptureConsentFlow()
+                if (viewModel.confirmAudioCaptureConsent()) {
+                    beginAudioCaptureConsentFlow()
+                }
             },
         )
     }
@@ -2463,7 +2465,7 @@ private fun StatusBannerStrip(
 }
 
 @Composable
-private fun YouTubeAudioCaptureBar(
+private fun PlaybackAudioCaptureBar(
     captureState: PlaybackCaptureState,
     isPlayerMuted: Boolean,
     onStartCapture: () -> Unit,
@@ -2486,7 +2488,7 @@ private fun YouTubeAudioCaptureBar(
         border = BorderStroke(1.dp, accent.copy(alpha = 0.35f)),
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("youtube_audio_capture_bar"),
+            .testTag("playback_audio_capture_bar"),
     ) {
         Column(
             modifier = Modifier

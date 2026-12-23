@@ -101,6 +101,7 @@ import com.example.domain.audio.MediaProjectionCaptureService
 import com.example.domain.audio.PlaybackAudioCaptureCoordinator
 import com.example.domain.audio.PlaybackCaptureState
 import com.example.domain.audio.PlaybackCaptureStatus
+import com.example.domain.audio.PlaybackCaptureTarget
 import com.example.domain.audio.PlaybackClockObservation
 import com.example.domain.export.VideoExporter
 import com.example.domain.layout.BalloonLayoutEngine
@@ -201,7 +202,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     private var subtitlePrepJob: Job? = null
     private var speakerToastJob: Job? = null
     private var nextSpeakerToastId = 0L
-    private var lastCapturedWebTrackSignature: String? = null
+    private var lastCapturedWebTrackSignature: Pair<Long, String>? = null
     private var lastHandledShareText: String? = null
     private var nextStreamCommandSeq = 0
     private var nextScoutCommandSeq = 0
@@ -245,6 +246,10 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     private var audioBridgeTelemetryJob: Job? = null
     private var audioBridgeSliceJob: Job? = null
     private val processedCaptureArtifactIds = mutableSetOf<String>()
+    private val playbackCaptureOwnerId = java.util.UUID.randomUUID().toString()
+    private var playbackCaptureNavigationGeneration = 0L
+    private var pendingPlaybackCaptureConsentTarget: PlaybackCaptureTarget? = null
+    private var lastViewerCaptureClock: PlaybackClockObservation? = null
 
     internal fun configureRollingBoundaryPolicyForTest(policy: RollingBoundaryPolicy) {
         sentinelCoordinator.configurePolicy(policy)
@@ -376,7 +381,84 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         mode: QuotaSaverMode = _uiState.value.quotaSaverMode,
     ): String = "${project.sourceLanguage}|${project.targetLanguage}|${project.translationMode.name}|${mode.name}"
 
-    private fun nextSessionToken(): Long = activeSessionToken.incrementAndGet()
+    private fun nextSessionToken(): Long {
+        val token = activeSessionToken.incrementAndGet()
+        playbackCaptureNavigationGeneration = 0L
+        lastCapturedWebTrackSignature = null
+        invalidatePlaybackCaptureForSourceChange()
+        return token
+    }
+
+    private fun currentPlaybackCaptureTarget(): PlaybackCaptureTarget? {
+        val state = _uiState.value
+        if (!PlaybackCaptureTarget.supports(state.project.videoSource.kind)) return null
+        return PlaybackCaptureTarget(
+            ownerId = playbackCaptureOwnerId,
+            projectId = state.project.id,
+            sourceKind = state.project.videoSource.kind,
+            sessionToken = activeSessionToken.get(),
+            seekGeneration = state.seekGeneration,
+            navigationGeneration = playbackCaptureNavigationGeneration,
+        )
+    }
+
+    private fun invalidatePlaybackCaptureForSourceChange() {
+        pendingPlaybackCaptureConsentTarget = null
+        lastViewerCaptureClock = null
+        processedCaptureArtifactIds.clear()
+        recentCapturedContextLines.clear()
+        readinessController.setLiveCaptureMode(false)
+        PlaybackAudioCaptureCoordinator.updatePlaybackClock(
+            PlaybackClockObservation("", 0L, isPlaying = false, isMuted = false, isAdPlaying = false),
+        )
+        if (PlaybackAudioCaptureCoordinator.state.value.isCaptureActive) {
+            PlaybackAudioCaptureCoordinator.requestStop(appContext)
+        }
+        _uiState.update { it.copy(showAudioCaptureConsentSheet = false) }
+    }
+
+    /** Only the visible player may anchor captured audio; UI play intent and Scout time are not evidence. */
+    private fun updatePlaybackCaptureViewerClock(positionMs: Long, isPlaying: Boolean) {
+        val state = _uiState.value
+        val target = currentPlaybackCaptureTarget() ?: return
+        val clock = PlaybackClockObservation(
+            videoId = target.mediaId,
+            mediaPositionMs = positionMs.coerceAtLeast(0L),
+            isPlaying = isPlaying,
+            isMuted = state.isMuted,
+            isAdPlaying = state.project.videoSource.kind == VideoSourceKind.YOUTUBE_COMPLIANT && state.isYouTubeAdPlaying,
+            playbackSpeed = state.playbackSpeed,
+        )
+        lastViewerCaptureClock = clock
+        PlaybackAudioCaptureCoordinator.updatePlaybackClock(clock)
+    }
+
+    private fun refreshPlaybackCaptureClock() {
+        val state = _uiState.value
+        val target = currentPlaybackCaptureTarget() ?: return
+        val lastActual = lastViewerCaptureClock?.takeIf { it.videoId == target.mediaId }
+        PlaybackAudioCaptureCoordinator.updatePlaybackClock(
+            lastActual?.copy(
+                isMuted = state.isMuted,
+                isAdPlaying = state.project.videoSource.kind == VideoSourceKind.YOUTUBE_COMPLIANT && state.isYouTubeAdPlaying,
+                playbackSpeed = state.playbackSpeed,
+            ) ?: PlaybackClockObservation(
+                videoId = target.mediaId,
+                mediaPositionMs = state.currentTimeMs,
+                isPlaying = false,
+                isMuted = state.isMuted,
+                isAdPlaying = false,
+                playbackSpeed = state.playbackSpeed,
+            ),
+        )
+    }
+
+    private fun canApplyCapturedPlaybackAudio(target: PlaybackCaptureTarget, ctx: WorkRequestContext): Boolean =
+        currentPlaybackCaptureTarget() == target && isRequestContextCurrent(ctx) &&
+            _uiState.value.project.subtitleSource != SubtitleSourceKind.UPLOADED_FILE &&
+            !LookaheadWindowPlanner.hasLoadedSubtitlesLocked(
+                _uiState.value.project.subtitleSource, _uiState.value.project.dialogueEvents,
+            )
 
     private fun isCurrentSession(sessionToken: Long, projectId: String? = null): Boolean {
         if (activeSessionToken.get() != sessionToken) return false
@@ -989,13 +1071,18 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
         audioBridgeTelemetryJob = viewModelScope.launch {
             PlaybackAudioCaptureCoordinator.state.collect { captureState ->
-                readinessController.setLiveCaptureMode(captureState.isCaptureActive)
+                val currentCaptureId = currentPlaybackCaptureTarget()?.mediaId
+                readinessController.setLiveCaptureMode(
+                    captureState.isCaptureActive && captureState.activeVideoId == currentCaptureId,
+                )
                 _uiState.update { cur ->
                     val isYt = cur.project.videoSource.kind == VideoSourceKind.YOUTUBE_COMPLIANT
                     val updatedYtCaps = if (!isYt) {
                         cur.youtubeCapabilities
                     } else {
-                        val hasVerifiedWav = captureState.verifiedSliceCount > 0
+                        val hasVerifiedWav = captureState.recentArtifacts.any {
+                            !it.isSilentDiscarded && it.videoId == currentCaptureId
+                        }
                         val latestSha = captureState.latestArtifact?.sha256Prefix.orEmpty()
                         val detail = when {
                             hasVerifiedWav -> "AudioPlaybackCapture (${captureState.verifiedSliceCount} verified WAV, sha256:${latestSha})"
@@ -2673,9 +2760,14 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             playing = if (holdAfterSeek) false else _uiState.value.isPlaying,
         )
         updateTimeAndLayout(clamped)
+        // Rotate the slice identity now; wait for the player to acknowledge the committed seek.
+        lastViewerCaptureClock = null
+        recentCapturedContextLines.clear()
+        refreshPlaybackCaptureClock()
     }
 
     fun onYouTubePlaybackState(positionMs: Long, durationMs: Long, isPlaying: Boolean) {
+        if (_uiState.value.project.videoSource.kind != VideoSourceKind.YOUTUBE_COMPLIANT) return
         val safePos = positionMs.coerceAtLeast(0L)
         if (isPlaying) {
             lastStreamPlayDispatchedAtMs = 0L
@@ -2720,19 +2812,6 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             )
         }
         val latestState = _uiState.value
-        val activeYtVideoId = latestState.project.videoSource.youtubeVideoId.orEmpty()
-        if (activeYtVideoId.isNotBlank()) {
-            PlaybackAudioCaptureCoordinator.updatePlaybackClock(
-                PlaybackClockObservation(
-                    videoId = activeYtVideoId,
-                    mediaPositionMs = latestState.currentTimeMs,
-                    isPlaying = isPlaying,
-                    isMuted = latestState.isMuted,
-                    isAdPlaying = latestState.isYouTubeAdPlaying,
-                    playbackSpeed = latestState.playbackSpeed,
-                )
-            )
-        }
         val readinessSnap = executePendingAutoResumeIfNeeded(
             readinessController.onPlayerPositionSample(
                 reportedPositionMs = latestState.currentTimeMs,
@@ -2740,6 +2819,9 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 ledger = coverageLedger,
             ),
         )
+        if (!readinessSnap.diagnostics.isSeekInFlight) {
+            updatePlaybackCaptureViewerClock(safePos, isPlaying)
+        }
         val shouldForceStreamPause = readinessSnap.isBufferingHoldActive ||
             readinessSnap.state == PlaybackReadinessState.PLAYBACK_OR_ANALYSIS_ERROR ||
             readinessSnap.userIntent == UserPlaybackIntent.PAUSE
@@ -2909,34 +2991,35 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun onYouTubeAdStateChanged(isAdPlaying: Boolean) {
+        if (_uiState.value.project.videoSource.kind != VideoSourceKind.YOUTUBE_COMPLIANT) return
         _uiState.update { cur ->
             if (cur.isYouTubeAdPlaying == isAdPlaying) cur else cur.copy(isYouTubeAdPlaying = isAdPlaying)
         }
-        val cur = _uiState.value
-        val ytVid = cur.project.videoSource.youtubeVideoId.orEmpty()
-        if (ytVid.isNotBlank()) {
-            PlaybackAudioCaptureCoordinator.updatePlaybackClock(
-                PlaybackClockObservation(
-                    videoId = ytVid,
-                    mediaPositionMs = cur.currentTimeMs,
-                    isPlaying = cur.isPlaying,
-                    isMuted = cur.isMuted,
-                    isAdPlaying = isAdPlaying,
-                    playbackSpeed = cur.playbackSpeed,
-                )
-            )
-        }
+        refreshPlaybackCaptureClock()
     }
 
     fun openAudioCaptureConsentSheet() {
+        if (!PlaybackCaptureTarget.supportsSpeed(_uiState.value.playbackSpeed)) {
+            _uiState.update { it.copy(statusBanner = "Set playback speed to 1× before starting audio capture") }
+            return
+        }
+        pendingPlaybackCaptureConsentTarget = currentPlaybackCaptureTarget() ?: return
         _uiState.update { it.copy(showAudioCaptureConsentSheet = true) }
     }
 
     fun dismissAudioCaptureConsentSheet() {
+        pendingPlaybackCaptureConsentTarget = null
         _uiState.update { it.copy(showAudioCaptureConsentSheet = false) }
     }
 
+    fun confirmAudioCaptureConsent(): Boolean {
+        _uiState.update { it.copy(showAudioCaptureConsentSheet = false) }
+        return pendingPlaybackCaptureConsentTarget != null &&
+            pendingPlaybackCaptureConsentTarget == currentPlaybackCaptureTarget()
+    }
+
     fun onAudioCapturePermissionDenied(reason: String) {
+        pendingPlaybackCaptureConsentTarget = null
         _uiState.update {
             it.copy(
                 showAudioCaptureConsentSheet = false,
@@ -2948,6 +3031,17 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     fun onMediaProjectionConsentResult(resultCode: Int, resultData: android.content.Intent?) {
         _uiState.update { it.copy(showAudioCaptureConsentSheet = false) }
+        val target = currentPlaybackCaptureTarget()
+        val consentTarget = pendingPlaybackCaptureConsentTarget
+        pendingPlaybackCaptureConsentTarget = null
+        if (target == null || target != consentTarget) {
+            _uiState.update { it.copy(statusBanner = "Video changed — tap Capture Audio again for this video") }
+            return
+        }
+        if (!PlaybackCaptureTarget.supportsSpeed(_uiState.value.playbackSpeed)) {
+            _uiState.update { it.copy(statusBanner = "Set playback speed to 1× before starting audio capture") }
+            return
+        }
         if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) {
             PlaybackAudioCaptureCoordinator.markUnsupportedOs()
             _uiState.update { it.copy(statusBanner = "AudioPlaybackCapture requires Android 10 or newer") }
@@ -2959,39 +3053,39 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             return
         }
         val cur = _uiState.value
-        val ytVid = cur.project.videoSource.youtubeVideoId.orEmpty()
-        if (ytVid.isNotBlank()) {
-            PlaybackAudioCaptureCoordinator.updatePlaybackClock(
-                PlaybackClockObservation(
-                    videoId = ytVid,
-                    mediaPositionMs = cur.currentTimeMs,
-                    isPlaying = cur.isPlaying,
-                    isMuted = cur.isMuted,
-                    isAdPlaying = cur.isYouTubeAdPlaying,
-                    playbackSpeed = cur.playbackSpeed,
-                )
-            )
+        refreshPlaybackCaptureClock()
+        try {
+            MediaProjectionCaptureService.startCapture(appContext, resultCode, resultData, target.mediaId)
+        } catch (error: Exception) {
+            val reason = "Could not start playback audio capture: ${error.localizedMessage ?: error.javaClass.simpleName}"
+            PlaybackAudioCaptureCoordinator.markError(reason)
+            _uiState.update { it.copy(statusBanner = reason) }
+            return
         }
-        readinessController.setLiveCaptureMode(true)
-        MediaProjectionCaptureService.startCapture(appContext, resultCode, resultData)
-        if (cur.isMuted) {
-            _uiState.update {
-                it.copy(statusBanner = "Audio capture active — unmute the YouTube player to capture spoken dialogue")
-            }
-        } else {
-            _uiState.update {
-                it.copy(statusBanner = "Listening to in-app playback audio (1x live capture)")
-            }
+        // The engine's STARTING/LISTENING telemetry enables live mode only after native startup.
+        _uiState.update {
+            it.copy(
+                statusBanner = if (cur.isMuted) {
+                    "Starting audio capture — unmute the video player to capture spoken dialogue"
+                } else {
+                    "Starting in-app playback audio capture (1× live)"
+                },
+            )
         }
     }
 
     fun stopAudioPlaybackCapture() {
+        pendingPlaybackCaptureConsentTarget = null
         readinessController.setLiveCaptureMode(false)
         PlaybackAudioCaptureCoordinator.requestStop(appContext)
         _uiState.update { it.copy(statusBanner = "Playback audio capture stopped") }
     }
 
     fun setAudioCaptureUidFilterMode(mode: CaptureUidFilterMode) {
+        if (PlaybackAudioCaptureCoordinator.state.value.isCaptureActive) {
+            _uiState.update { it.copy(statusBanner = "Stop Capture before changing the audio source filter") }
+            return
+        }
         PlaybackAudioCaptureCoordinator.setUidFilterMode(mode)
     }
 
@@ -3018,13 +3112,13 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     internal suspend fun processCapturedPlaybackAudioSlice(slice: CapturedAudioSlice) {
         val artifact = slice.artifact
-        if (!processedCaptureArtifactIds.add(artifact.artifactId)) return
-
         val state = _uiState.value
         val proj = state.project
-        if (proj.videoSource.kind != VideoSourceKind.YOUTUBE_COMPLIANT) return
-        val projVid = proj.videoSource.youtubeVideoId.orEmpty()
-        if (projVid.isNotBlank() && projVid != artifact.videoId) return
+        val captureTarget = currentPlaybackCaptureTarget() ?: return
+        if (!captureTarget.accepts(artifact) || proj.subtitleSource == SubtitleSourceKind.UPLOADED_FILE ||
+            LookaheadWindowPlanner.hasLoadedSubtitlesLocked(proj.subtitleSource, proj.dialogueEvents)
+        ) return
+        if (!processedCaptureArtifactIds.add(artifact.artifactId)) return
 
         val sliceStartMs = artifact.mediaStartMs.coerceAtLeast(0L)
         val sliceEndMs = artifact.mediaEndMs.coerceAtLeast(sliceStartMs + 1_000L)
@@ -3062,16 +3156,8 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         )
         val aiElapsedMs = ((System.nanoTime() - aiStartNano) / 1_000_000L).coerceAtLeast(1L)
 
-        if (!isRequestContextCurrent(requestCtx)) {
-            coverageLedger.recordOutcome(
-                startMs = sliceStartMs,
-                endMs = sliceEndMs,
-                status = CoverageStatus.PENDING,
-                source = SubtitleSourceKind.AI_DRAFT,
-                incrementRetry = false,
-            )
-            return
-        }
+        // A late result must never write into a new project's coverage or release ledger.
+        if (!canApplyCapturedPlaybackAudio(captureTarget, requestCtx)) return
 
         if (result.isFailure) {
             val err = result.exceptionOrNull()
@@ -3113,7 +3199,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             }
             val (silenceOutcome, silenceSnap) = stageAndReviewIntervalThroughReleaseGate(
                 project = _uiState.value.project,
-                intervalId = "ytcap_${artifact.artifactId}",
+                intervalId = "playbackcap_${artifact.artifactId}",
                 startMs = sliceStartMs,
                 endMs = sliceEndMs,
                 events = emptyList(),
@@ -3201,6 +3287,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             }
         }
 
+        if (!canApplyCapturedPlaybackAudio(captureTarget, requestCtx)) return
         val paced = SubtitleParser.applyReadingPacingGuardrails(rawEvents)
         val mergeReport = LookaheadWindowPlanner.mergeWindowDialogueEventsWithReport(
             existing = latestProj.dialogueEvents.filterNot {
@@ -3219,12 +3306,12 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             existingSpeakers = latestProj.speakers,
             rememberedCharacterColors = _uiState.value.characterColorMemory,
         )
-        if (!isRequestContextCurrent(requestCtx)) return
+        if (!canApplyCapturedPlaybackAudio(captureTarget, requestCtx)) return
 
         val intervalEvents = attributed.filter { it.startTimeMs in sliceStartMs until (sliceEndMs + 1_000L) }
         val (reviewOutcome, releaseSnap) = stageAndReviewIntervalThroughReleaseGate(
             project = latestProj.copy(speakers = updatedSpeakers, dialogueEvents = attributed),
-            intervalId = "ytcap_${artifact.artifactId}",
+            intervalId = "playbackcap_${artifact.artifactId}",
             startMs = sliceStartMs,
             endMs = sliceEndMs,
             events = intervalEvents,
@@ -3359,11 +3446,10 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun onWebStreamPlaybackState(positionMs: Long, durationMs: Long, isPlaying: Boolean) {
+        if (_uiState.value.project.videoSource.kind != VideoSourceKind.WEB_STREAM) return
         if (isPlaying) {
             lastStreamPlayDispatchedAtMs = 0L
         }
-        val withinStartupPlayGrace = !isPlaying &&
-            (System.currentTimeMillis() - lastStreamPlayDispatchedAtMs) < 4_500L
         _uiState.update { state ->
             if (state.project.videoSource.kind != VideoSourceKind.WEB_STREAM) return@update state
             val updatedProj = if (durationMs > 1000L && durationMs != state.project.videoSource.durationMs) {
@@ -3376,8 +3462,6 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 state.project
             }
             val safePos = positionMs.coerceAtLeast(0L)
-            val keepUiPlaying = isPlaying ||
-                (withinStartupPlayGrace && state.isPlaying && state.readinessSnapshot.userIntent == UserPlaybackIntent.PLAY)
             playbackClockAnchor.reconcileRemoteSample(
                 reportedPosMs = safePos,
                 speed = state.playbackSpeed,
@@ -3395,8 +3479,8 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             )
             state.copy(
                 project = updatedProj,
-                isPlaying = keepUiPlaying,
-                hasPendingPlayIntro = if (keepUiPlaying) false else state.hasPendingPlayIntro,
+                isPlaying = isPlaying,
+                hasPendingPlayIntro = if (isPlaying) false else state.hasPendingPlayIntro,
                 currentTimeMs = presentationMs,
                 placedBalloons = balloons,
                 activeChapter = activeChapter,
@@ -3411,6 +3495,9 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 ledger = coverageLedger,
             )
         )
+        if (!readinessSnap.diagnostics.isSeekInFlight) {
+            updatePlaybackCaptureViewerClock(positionMs, isPlaying)
+        }
         val shouldForceStreamPause = readinessSnap.isBufferingHoldActive ||
             readinessSnap.state == PlaybackReadinessState.PLAYBACK_OR_ANALYSIS_ERROR ||
             readinessSnap.userIntent == UserPlaybackIntent.PAUSE
@@ -3458,7 +3545,9 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         val current = _uiState.value.project
         if (current.videoSource.kind != VideoSourceKind.WEB_STREAM) return
         if (current.subtitleSource == SubtitleSourceKind.UPLOADED_FILE) return
-        if (rawJson.isBlank() || rawJson == lastCapturedWebTrackSignature) return
+        val sessionToken = activeSessionToken.get()
+        val trackSignature = sessionToken to rawJson
+        if (rawJson.isBlank() || trackSignature == lastCapturedWebTrackSignature) return
 
         val capturedEvents = parseCapturedWebTrackJson(
             rawJson = rawJson,
@@ -3468,8 +3557,6 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         )
         if (capturedEvents.isEmpty()) return
 
-        lastCapturedWebTrackSignature = rawJson
-        val sessionToken = activeSessionToken.get()
         viewModelScope.launch {
             val (speakers, attributed) = attributionEngine.assignSpeakers(
                 events = capturedEvents,
@@ -3480,6 +3567,11 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             )
             if (!isCurrentSession(sessionToken, current.id)) return@launch
             val latestProj = _uiState.value.project
+            if (latestProj.videoSource.kind != VideoSourceKind.WEB_STREAM ||
+                latestProj.subtitleSource == SubtitleSourceKind.UPLOADED_FILE ||
+                lastCapturedWebTrackSignature == trackSignature
+            ) return@launch
+            lastCapturedWebTrackSignature = trackSignature
             val effectiveDur = maxOf(
                 latestProj.videoSource.durationMs,
                 attributed.maxOfOrNull { it.endTimeMs } ?: 0L,
@@ -3958,6 +4050,13 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun onViewerWebNavChanged(nav: WebNavigationState) {
+        val previousUrl = _uiState.value.viewerWebNav.currentUrl
+        if (_uiState.value.project.videoSource.kind == VideoSourceKind.WEB_STREAM &&
+            previousUrl.isNotBlank() && nav.currentUrl.isNotBlank() && previousUrl != nav.currentUrl
+        ) {
+            playbackCaptureNavigationGeneration += 1L
+            invalidatePlaybackCaptureForSourceChange()
+        }
         _uiState.update { cur -> cur.copy(viewerWebNav = nav) }
         maybeAutoSyncScoutFromViewer()
     }
@@ -4583,20 +4682,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         val nextMuted = !_uiState.value.isMuted
         exoPlayer.volume = if (nextMuted) 0f else 1f
         _uiState.update { it.copy(isMuted = nextMuted) }
-        val cur = _uiState.value
-        val ytVid = cur.project.videoSource.youtubeVideoId.orEmpty()
-        if (ytVid.isNotBlank()) {
-            PlaybackAudioCaptureCoordinator.updatePlaybackClock(
-                PlaybackClockObservation(
-                    videoId = ytVid,
-                    mediaPositionMs = cur.currentTimeMs,
-                    isPlaying = cur.isPlaying,
-                    isMuted = nextMuted,
-                    isAdPlaying = cur.isYouTubeAdPlaying,
-                    playbackSpeed = cur.playbackSpeed,
-                )
-            )
-        }
+        refreshPlaybackCaptureClock()
     }
 
     fun setDisplayMode(mode: CaptionDisplayMode) {
@@ -4674,6 +4760,12 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     fun setPlaybackSpeed(speed: Float) {
         val nextSpeed = speed.coerceIn(0.5f, 2.0f)
+        if (!PlaybackCaptureTarget.supportsSpeed(nextSpeed) &&
+            PlaybackAudioCaptureCoordinator.state.value.isCaptureActive
+        ) {
+            stopAudioPlaybackCapture()
+            _uiState.update { it.copy(statusBanner = "Audio capture stopped — live capture requires 1× playback") }
+        }
         val cur = _uiState.value
         if (cur.project.videoSource.kind == VideoSourceKind.LOCAL_MP4) {
             exoPlayer.playbackParameters = PlaybackParameters(nextSpeed)
@@ -4690,6 +4782,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 sentinelSnapshot = sentinelSnap,
             )
         }
+        refreshPlaybackCaptureClock()
     }
 
     fun toggleFullscreenTheater() {

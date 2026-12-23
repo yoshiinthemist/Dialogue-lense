@@ -107,6 +107,7 @@ import com.example.domain.analysis.TranscriptDiagnostics
 import com.example.domain.audio.CaptureUidFilterMode
 import com.example.domain.audio.PlaybackCaptureState
 import com.example.domain.audio.PlaybackCaptureStatus
+import com.example.domain.audio.PlaybackCaptureTarget
 import com.example.domain.layout.VisualStabilityDiagnosticsSnapshot
 import com.example.domain.media.MediaCapabilities
 import com.example.domain.media.MediaSourceAdapterRegistry
@@ -1932,7 +1933,7 @@ private fun StudioDiagnosticsTab(
                 }
             }
         }
-        if (project.videoSource.kind == VideoSourceKind.YOUTUBE_COMPLIANT ||
+        if (PlaybackCaptureTarget.supports(project.videoSource.kind) ||
             playbackCaptureState.isCaptureActive ||
             playbackCaptureState.recentArtifacts.isNotEmpty()
         ) {
@@ -2027,7 +2028,7 @@ private fun StudioDiagnosticsTab(
 
                         DiagnosticMetricRow(
                             "Capture consent / artifact",
-                            "consent=${if (youtubeCapabilities.hasPlaybackCaptureConsent) "Yes" else "No"} · verifiedWav=${if (youtubeCapabilities.hasVerifiedAudioArtifact) "Yes" else "No"} · lookahead=${if (youtubeCapabilities.hasAheadOfPlaybackAccess) "Yes" else "1x live only"}",
+                            "consent=${if (playbackCaptureState.isCaptureActive) "Active" else "Inactive"} · verifiedWav=${if (playbackCaptureState.verifiedSliceCount > 0) "Yes" else "No"} · lookahead=1x live only",
                         )
                         DiagnosticMetricRow(
                             "Slice counts",
@@ -2044,15 +2045,25 @@ private fun StudioDiagnosticsTab(
                         ) {
                             FilterChip(
                                 selected = playbackCaptureState.uidFilterMode == CaptureUidFilterMode.SAME_APP_UID,
+                                enabled = !playbackCaptureState.isCaptureActive,
                                 onClick = { onSelectCaptureUidMode(CaptureUidFilterMode.SAME_APP_UID) },
                                 label = { Text(stringResource(R.string.diagnostics_uid_mode_same_app), fontSize = 11.5.sp) },
                                 modifier = Modifier.testTag("uid_filter_same_app_chip"),
                             )
                             FilterChip(
                                 selected = playbackCaptureState.uidFilterMode == CaptureUidFilterMode.ALL_MEDIA_USAGE,
+                                enabled = !playbackCaptureState.isCaptureActive,
                                 onClick = { onSelectCaptureUidMode(CaptureUidFilterMode.ALL_MEDIA_USAGE) },
                                 label = { Text(stringResource(R.string.diagnostics_uid_mode_all_media), fontSize = 11.5.sp) },
                                 modifier = Modifier.testTag("uid_filter_all_media_chip"),
+                            )
+                        }
+
+                        if (playbackCaptureState.isCaptureActive) {
+                            Text(
+                                text = stringResource(R.string.diagnostics_uid_mode_restart_hint),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
 

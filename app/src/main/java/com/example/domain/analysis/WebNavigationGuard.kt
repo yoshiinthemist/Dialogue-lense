@@ -30,6 +30,7 @@ data class WebNavigationState(
     val lastBlockedUrl: String? = null,
     val lastBlockedHost: String? = null,
     val isLoading: Boolean = false,
+    val playbackDiagnostic: String = "",
 )
 
 data class SniffedWebMediaStream(

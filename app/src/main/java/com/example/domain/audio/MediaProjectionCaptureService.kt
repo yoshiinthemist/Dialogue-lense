@@ -73,6 +73,17 @@ class MediaProjectionCaptureService : Service() {
             return START_NOT_STICKY
         }
 
+        // Consent belongs to the exact source/session approved before this service was queued.
+        val approvedMediaId = intent?.getStringExtra(EXTRA_CAPTURE_MEDIA_ID).orEmpty()
+        if (!PlaybackAudioCaptureCoordinator.matchesPlaybackTarget(approvedMediaId)) {
+            PlaybackAudioCaptureCoordinator.markError(
+                "Capture start cancelled because the video or playback speed changed. Tap Capture Audio again.",
+            )
+            stopForegroundSafely()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         val projectionManager = getSystemService(MediaProjectionManager::class.java)
         val projection = try {
             projectionManager?.getMediaProjection(resultCode, resultData)
@@ -183,12 +194,14 @@ class MediaProjectionCaptureService : Service() {
         const val ACTION_STOP_CAPTURE = "com.example.domain.audio.ACTION_STOP_CAPTURE"
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
+        const val EXTRA_CAPTURE_MEDIA_ID = "extra_capture_media_id"
 
-        fun startCapture(context: Context, resultCode: Int, resultData: Intent) {
+        fun startCapture(context: Context, resultCode: Int, resultData: Intent, captureMediaId: String) {
             val intent = Intent(context, MediaProjectionCaptureService::class.java).apply {
                 action = ACTION_START_CAPTURE
                 putExtra(EXTRA_RESULT_CODE, resultCode)
                 putExtra(EXTRA_RESULT_DATA, resultData)
+                putExtra(EXTRA_CAPTURE_MEDIA_ID, captureMediaId)
             }
             ContextCompat.startForegroundService(context, intent)
         }
