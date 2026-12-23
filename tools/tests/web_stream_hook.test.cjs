@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const WEB_STREAM_PLAYER_PATH = path.resolve(
+const WEB_STREAM_PLAYER_PATH = process.env.DL_WEB_STREAM_PLAYER_SOURCE || path.resolve(
   __dirname,
   '../../app/src/main/java/com/example/ui/player/WebStreamPlayer.kt'
 );
@@ -15,7 +15,7 @@ const MAIN_ACTIVITY_PATH = path.resolve(
   '../../app/src/main/java/com/example/MainActivity.kt'
 );
 
-function loadHookScript({ isScoutInstance = false, seedDomain = 'example.com', initialIsolate = true, initialMuted = false, initialPlaying = false } = {}) {
+function loadHookScript({ isScoutInstance = false, seedDomain = 'example.com', initialIsolate = true, initialMuted = false, initialPlaying = false, documentGeneration = 1 } = {}) {
   const kotlinSrc = fs.readFileSync(WEB_STREAM_PLAYER_PATH, 'utf8');
   const fnIdx = kotlinSrc.indexOf('private fun buildWebStreamHookScript(');
   assert.ok(fnIdx >= 0, 'buildWebStreamHookScript not found in WebStreamPlayer.kt');
@@ -27,6 +27,7 @@ function loadHookScript({ isScoutInstance = false, seedDomain = 'example.com', i
   raw = raw
     .replace(/\$\{if \(isScoutInstance\) "true" else "false"\}/g, String(!!isScoutInstance))
     .replace(/\$safeSeedDomain/g, String(seedDomain).replace(/'/g, ''))
+    .replace(/\$documentGeneration/g, String(documentGeneration))
     .replace(/\$\{if \(initialIsolate\) "true" else "false"\}/g, String(!!initialIsolate))
     .replace(/\$\{if \(initialMuted \|\| isScoutInstance\) "true" else "false"\}/g, String(Boolean(initialMuted || isScoutInstance)))
     .replace(/\$\{if \(initialPlaying\) "true" else "false"\}/g, String(!!initialPlaying));
@@ -206,6 +207,7 @@ function createDomEnv() {
   docEl.appendChild(body);
 
   const progressCalls = [];
+  const diagnosticCalls = [];
   const intervals = [];
   const windowObj = {
     innerWidth: 1080,
@@ -213,7 +215,8 @@ function createDomEnv() {
     location: { href: 'https://example.com/watch/1' },
     HTMLAnchorElement: function () {},
     DialogueLensWeb: {
-      onProgress(cur, dur, playing) { progressCalls.push({ cur, dur, playing }); },
+      onProgress(cur, dur, playing, documentGeneration) { progressCalls.push({ cur, dur, playing, documentGeneration }); },
+      onPlaybackDiagnostic(code, documentGeneration) { diagnosticCalls.push({ code, documentGeneration }); },
       onNavHeartbeat() {},
       onPageMetadata() {},
       onDirectMediaUrl() {},
@@ -235,7 +238,7 @@ function createDomEnv() {
   windowObj.window = windowObj;
   doc.defaultView = windowObj;
 
-  return { doc, body, head, docEl, windowObj, progressCalls, intervals };
+  return { doc, body, head, docEl, windowObj, progressCalls, diagnosticCalls, intervals };
 }
 
 function runHook(env, options = {}) {
@@ -501,3 +504,215 @@ test('12. dlWebPlay persists across late-mounted video and initialPlaying=true, 
   assert.equal(lateVideo.playCalls, 2);
 });
 
+test('13. Rejected Play keeps actual playback false and reports a safe, bounded failure', async () => {
+  const env = createDomEnv();
+  let now = 10000;
+  env.windowObj.Date = { now: () => now };
+  const video = new FakeElement('video', { paused: true });
+  video.playImpl = () => Promise.reject(Object.assign(new Error('private page details'), { name: 'NotAllowedError' }));
+  env.body.appendChild(video);
+  runHook(env);
+  env.windowObj.dlWebPlay();
+  await Promise.resolve();
+  env.windowObj.__dlScanTracks();
+  assert.equal(env.progressCalls.at(-1).playing, false, 'a requested or rejected Play must not advance the app clock');
+  assert.equal(env.progressCalls.at(-1).cur, 1000);
+  assert.equal(env.windowObj.__dlDesiredPlaying, true, 'intent stays separate from observed playback');
+  assert.deepEqual(env.diagnosticCalls.map((x) => x.code), ['play_blocked']);
+  for (let i = 0; i < 30; i += 1) { now += 700; env.windowObj.__dlScanTracks(); }
+  assert.equal(video.playCalls, 1, 'terminal rejection must stop automatic retries');
+  assert.equal(env.diagnosticCalls.length, 1, 'identical diagnostics must be deduplicated');
+  assert.equal(JSON.stringify(env.diagnosticCalls).includes('private page details'), false);
+});
+
+test('14. A seek issued before video mount waits for metadata and is applied once', () => {
+  const env = createDomEnv();
+  runHook(env);
+  env.windowObj.dlWebSeek(75);
+  const video = new FakeElement('video');
+  video.readyState = 0;
+  let position = 1;
+  let writes = 0;
+  Object.defineProperty(video, 'currentTime', {
+    get: () => position,
+    set: (value) => { assert.ok(video.readyState >= 1); writes += 1; position = value; },
+  });
+  env.body.appendChild(video);
+  env.windowObj.__dlScanTracks();
+  assert.equal(writes, 0, 'wait for metadata before assigning currentTime');
+  video.readyState = 1;
+  video.dispatchEvent('loadedmetadata');
+  env.windowObj.__dlScanTracks();
+  assert.equal(position, 75, 'late mounted media receives the requested seek');
+  assert.equal(writes, 1);
+  position = 80;
+  for (let i = 0; i < 5; i += 1) env.windowObj.__dlScanTracks();
+  assert.equal(position, 80, 'subsequent scans must not rewind playback');
+  assert.equal(writes, 1);
+});
+
+test('15. Pause cancels pending retry and ignores an in-flight Play rejection', async () => {
+  const env = createDomEnv();
+  let now = 10000;
+  env.windowObj.Date = { now: () => now };
+  const video = new FakeElement('video');
+  let rejectPlay;
+  video.playImpl = () => new Promise((resolve, reject) => { rejectPlay = reject; });
+  env.body.appendChild(video);
+  runHook(env);
+  env.windowObj.dlWebPlay();
+  env.windowObj.dlWebPause();
+  rejectPlay(Object.assign(new Error('cancelled'), { name: 'NotAllowedError' }));
+  await Promise.resolve();
+  now += 2000;
+  env.windowObj.__dlScanTracks();
+  assert.equal(video.playCalls, 1);
+  assert.equal(env.progressCalls.at(-1).playing, false);
+  assert.equal(env.diagnosticCalls.length, 0, 'cancelled intent must not emit a late failure');
+});
+
+test('16. Missing accessible media times out once, without treating an embed as playing', () => {
+  const env = createDomEnv();
+  let now = 10000;
+  env.windowObj.Date = { now: () => now };
+  const frame = new FakeElement('iframe', { src: 'https://example.net/embed/neutral' });
+  Object.defineProperty(frame, 'contentDocument', { get() { throw new Error('cross-origin'); } });
+  env.body.appendChild(frame);
+  runHook(env, { initialPlaying: true });
+  assert.equal(env.progressCalls.at(-1)?.playing, false);
+  now += 8100;
+  env.windowObj.__dlScanTracks();
+  assert.equal(env.diagnosticCalls.at(-1)?.code, 'embedded_player');
+  const calls = env.diagnosticCalls.length;
+  for (let i = 0; i < 10; i += 1) { now += 1000; env.windowObj.__dlScanTracks(); }
+  assert.equal(env.diagnosticCalls.length, calls);
+  assert.ok(env.progressCalls.every((x) => x.playing === false));
+});
+
+test('17. Pending seek follows a replacement before metadata, then is consumed', () => {
+  const env = createDomEnv();
+  const first = new FakeElement('video');
+  first.readyState = 0;
+  env.body.appendChild(first);
+  runHook(env);
+  env.windowObj.dlWebSeek(40);
+  env.body.removeChild(first);
+  const second = new FakeElement('video');
+  env.body.appendChild(second);
+  env.windowObj.__dlScanTracks();
+  assert.equal(second.currentTime, 40);
+  env.body.removeChild(second);
+  const third = new FakeElement('video');
+  third.currentTime = 46;
+  env.body.appendChild(third);
+  env.windowObj.__dlScanTracks();
+  assert.equal(third.currentTime, 46, 'replacing media after a completed seek must not replay an obsolete request');
+});
+
+test('18. Re-injection does not restart the bounded Play retry window or re-apply a seek', () => {
+  const env = createDomEnv();
+  let now = 10000;
+  env.windowObj.Date = { now: () => now };
+  const video = new FakeElement('video');
+  video.playImpl = () => Promise.resolve(); // remains paused: resolving a promise is not proof of playback
+  env.body.appendChild(video);
+  runHook(env, { initialPlaying: true });
+  env.windowObj.dlWebSeek(20);
+  video.currentTime = 25;
+  const deadline = env.windowObj.__dlPlayKickDeadline;
+  now += 4000;
+  runHook(env, { initialPlaying: true });
+  assert.equal(env.windowObj.__dlPlayKickDeadline, deadline);
+  assert.equal(video.currentTime, 25);
+  now += 4100;
+  env.windowObj.__dlScanTracks();
+  assert.equal(env.diagnosticCalls.at(-1)?.code, 'play_timeout');
+  assert.equal(env.progressCalls.at(-1).playing, false);
+});
+
+test('19. Buffering and missing media stop reported playback while preserving the last observed clock', () => {
+  const env = createDomEnv();
+  const video = new FakeElement('video', { paused: false });
+  video.currentTime = 31;
+  env.body.appendChild(video);
+  runHook(env, { documentGeneration: 7 });
+  assert.equal(env.progressCalls.at(-1).playing, true);
+  assert.equal(env.progressCalls.at(-1).documentGeneration, 7);
+  video.readyState = 2;
+  env.windowObj.__dlScanTracks();
+  assert.equal(env.progressCalls.at(-1).playing, false);
+  env.body.removeChild(video);
+  env.windowObj.__dlScanTracks();
+  assert.equal(env.progressCalls.at(-1).playing, false);
+  assert.equal(env.progressCalls.at(-1).cur, 31000);
+});
+
+test('20. Old media rejection cannot overwrite a successfully playing replacement', async () => {
+  const env = createDomEnv();
+  const first = new FakeElement('video');
+  let rejectPlay;
+  first.playImpl = () => new Promise((resolve, reject) => { rejectPlay = reject; });
+  env.body.appendChild(first);
+  runHook(env);
+  env.windowObj.dlWebPlay();
+  env.body.removeChild(first);
+  const second = new FakeElement('video', { paused: false });
+  env.body.appendChild(second);
+  env.windowObj.__dlScanTracks();
+  rejectPlay(Object.assign(new Error('stale source'), { name: 'NotSupportedError' }));
+  await Promise.resolve();
+  assert.equal(env.progressCalls.at(-1).playing, true);
+  assert.equal(env.diagnosticCalls.length, 0);
+});
+
+test('21. Transient interrupted Play retries only inside its deadline', async () => {
+  const env = createDomEnv();
+  let now = 10000;
+  env.windowObj.Date = { now: () => now };
+  const video = new FakeElement('video');
+  video.playImpl = () => Promise.reject(Object.assign(new Error('source switching'), { name: 'AbortError' }));
+  env.body.appendChild(video);
+  runHook(env);
+  env.windowObj.dlWebPlay();
+  for (let i = 0; i < 25; i += 1) {
+    await Promise.resolve();
+    now += 700;
+    env.windowObj.__dlScanTracks();
+  }
+  assert.ok(video.playCalls > 1 && video.playCalls <= 13, 'transient retries must stay within the 8-second window');
+  assert.deepEqual(env.diagnosticCalls.map((x) => x.code), ['play_timeout']);
+  assert.ok(env.progressCalls.every((x) => !x.playing));
+});
+
+test('22. A seek that the media keeps rejecting stops retries and exposes a safe diagnostic', () => {
+  const env = createDomEnv();
+  let now = 10000;
+  env.windowObj.Date = { now: () => now };
+  const video = new FakeElement('video');
+  let writes = 0;
+  Object.defineProperty(video, 'currentTime', {
+    get: () => 1,
+    set: () => { writes += 1; throw new Error('private seek failure'); },
+  });
+  env.body.appendChild(video);
+  runHook(env);
+  assert.doesNotThrow(() => env.windowObj.dlWebSeek(25));
+  for (let i = 0; i < 25; i += 1) { now += 700; env.windowObj.__dlScanTracks(); }
+  assert.ok(writes > 1 && writes <= 13);
+  assert.deepEqual(env.diagnosticCalls.map((x) => x.code), ['seek_failed']);
+  assert.equal(env.windowObj.__dlPendingSeek, null);
+});
+
+test('23. A newer pending seek replaces an older request, and Pause preserves the requested position', () => {
+  const env = createDomEnv();
+  runHook(env, { initialPlaying: true });
+  env.windowObj.dlWebSeek(20);
+  env.windowObj.dlWebSeek(55);
+  env.windowObj.dlWebPause();
+  const video = new FakeElement('video');
+  env.body.appendChild(video);
+  env.windowObj.__dlScanTracks();
+  assert.equal(video.currentTime, 55);
+  assert.equal(video.playCalls, 0, 'app Pause cancels late autoplay but must allow a paused seek');
+  assert.equal(env.progressCalls.at(-1).playing, false);
+});

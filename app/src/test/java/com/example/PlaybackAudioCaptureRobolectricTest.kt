@@ -121,6 +121,8 @@ class PlaybackAudioCaptureRobolectricTest {
         vm.dismissAudioCaptureConsentSheet()
         assertFalse(vm.uiState.value.showAudioCaptureConsentSheet)
 
+        vm.openAudioCaptureConsentSheet()
+        assertTrue(vm.confirmAudioCaptureConsent())
         vm.onMediaProjectionConsentResult(Activity.RESULT_CANCELED, Intent())
         assertEquals(
             PlaybackCaptureStatus.PERMISSION_DENIED,

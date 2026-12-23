@@ -14,6 +14,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.model.BalloonStyleSettings
 import com.example.data.model.CaptionOriginKind
@@ -39,9 +40,16 @@ import com.example.domain.analysis.LiveStageFrameSnapshot
 import com.example.domain.layout.PlacedBalloon
 import com.example.domain.layout.TailDirection
 import com.example.domain.layout.VisualStabilityDiagnostics
+import com.example.domain.playback.UserPlaybackIntent
 import com.example.ui.player.SpeechBalloonView
 import com.example.ui.state.DialogueLensViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -137,6 +145,47 @@ class DialogueLensViewModelAndRendererIntegrationRobolectricTest {
             isAmbiguousFallback = false,
             isUnknownSpeaker = false,
         )
+    }
+
+    private fun makeWebProject(
+        id: String,
+        subtitleSource: SubtitleSourceKind = SubtitleSourceKind.EMBEDDED_TRACK,
+        events: List<DialogueEvent> = emptyList(),
+    ): DialogueLensProject = makeProject(
+        id = id,
+        subtitleSource = subtitleSource,
+        events = events,
+    ).copy(
+        videoSource = VideoSource(
+            uriString = "https://example.com/watch/$id",
+            displayName = "Web caption ownership fixture",
+            kind = VideoSourceKind.WEB_STREAM,
+            durationMs = 120_000L,
+            width = 1920,
+            height = 1080,
+        ),
+    )
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun withQueuedViewModel(
+        block: (DialogueLensViewModel, TestCoroutineScheduler) -> Unit,
+    ) {
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(StandardTestDispatcher(scheduler))
+        val store = ViewModelStore()
+        try {
+            val vm = DialogueLensViewModel(ApplicationProvider.getApplicationContext())
+            store.put("web-caption-ownership", vm)
+            vm.setQuotaSaverMode(QuotaSaverMode.ZERO_CLOUD)
+            block(vm, scheduler)
+        } finally {
+            try {
+                store.clear()
+                scheduler.runCurrent()
+            } finally {
+                Dispatchers.resetMain()
+            }
+        }
     }
 
     @Test
@@ -463,6 +512,80 @@ class DialogueLensViewModelAndRendererIntegrationRobolectricTest {
             "Captured web captions after user Play press must ensure isPlaying=true",
             vm.uiState.value.isPlaying,
         )
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun capturedWebTrackDeduplicationDoesNotLeakAcrossSavedProjects() = withQueuedViewModel { vm, scheduler ->
+        val rawTrack = """[{"startMs":0,"endMs":4000,"text":"Shared opening caption"}]"""
+        vm.loadProject(makeWebProject(id = "first_saved_web_project"))
+        vm.onWebStreamCapturedCaptions(rawTrack)
+        scheduler.runCurrent()
+        assertTrue(vm.uiState.value.project.dialogueEvents.any { it.sourceText == "Shared opening caption" })
+
+        // Two saved projects can legitimately expose byte-identical subtitle tracks.
+        vm.loadProject(makeWebProject(id = "second_saved_web_project"))
+        assertTrue(vm.uiState.value.project.dialogueEvents.isEmpty())
+        vm.onWebStreamCapturedCaptions(rawTrack)
+        scheduler.runCurrent()
+
+        assertEquals("second_saved_web_project", vm.uiState.value.project.id)
+        assertTrue(
+            "An accepted caption track in another project must not suppress this project's first capture",
+            vm.uiState.value.project.dialogueEvents.any { it.sourceText == "Shared opening caption" },
+        )
+        assertEquals(SubtitleSourceKind.EMBEDDED_TRACK, vm.uiState.value.project.subtitleSource)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun queuedWebTrackCannotReplaceSubtitlesImportedBeforeDelivery() = withQueuedViewModel { vm, scheduler ->
+        val project = makeWebProject(id = "web_project_with_uploaded_track")
+        vm.loadProject(project)
+        val originalSession = vm.captureWorkRequestContext().sessionToken
+        vm.onWebStreamCapturedCaptions("""[{"startMs":0,"endMs":4000,"text":"Stale page caption"}]""")
+        assertTrue("Capture work must still be queued", vm.uiState.value.project.dialogueEvents.isEmpty())
+
+        // Shared subtitle text uses the same authoritative source as an uploaded file and applies
+        // synchronously, so it can overtake caption work already queued in this same session.
+        vm.handleSharedIncomingText(
+            "1\n00:00:00,000 --> 00:00:04,000\nThe user's chosen subtitle\n",
+        )
+        assertEquals(originalSession, vm.captureWorkRequestContext().sessionToken)
+        assertEquals(SubtitleSourceKind.UPLOADED_FILE, vm.uiState.value.project.subtitleSource)
+        val uploadedEvents = vm.uiState.value.project.dialogueEvents
+        assertTrue(uploadedEvents.any { it.sourceText == "The user's chosen subtitle" })
+        scheduler.runCurrent()
+
+        assertEquals(SubtitleSourceKind.UPLOADED_FILE, vm.uiState.value.project.subtitleSource)
+        assertEquals(uploadedEvents.map { it.id }, vm.uiState.value.project.dialogueEvents.map { it.id })
+        assertEquals(uploadedEvents.map { it.sourceText }, vm.uiState.value.project.dialogueEvents.map { it.sourceText })
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun queuedWebCaptionsAreSessionScopedAndRespectExplicitPause() = withQueuedViewModel { vm, scheduler ->
+        val rawTrack = """[{"startMs":0,"endMs":4000,"text":"Current session caption"}]"""
+        vm.loadProject(makeWebProject(id = "previous_web_session"))
+        vm.onWebStreamCapturedCaptions(rawTrack)
+
+        // The first capture has not applied yet when the user switches to another saved project.
+        vm.loadProject(makeWebProject(id = "current_web_session"))
+        vm.togglePlayPause()
+        assertEquals(UserPlaybackIntent.PLAY, vm.uiState.value.readinessSnapshot.userIntent)
+        vm.togglePlayPause()
+        assertEquals(UserPlaybackIntent.PAUSE, vm.uiState.value.readinessSnapshot.userIntent)
+        vm.onWebStreamCapturedCaptions(rawTrack)
+        scheduler.runCurrent()
+
+        assertEquals("current_web_session", vm.uiState.value.project.id)
+        assertTrue(
+            "A stale queued capture must not consume the current session's identical track",
+            vm.uiState.value.project.dialogueEvents.any { it.sourceText == "Current session caption" },
+        )
+        assertFalse("Captions arriving after Pause must not restart playback", vm.uiState.value.isPlaying)
+        assertEquals(UserPlaybackIntent.PAUSE, vm.uiState.value.readinessSnapshot.userIntent)
+        assertFalse("Late captions must not emit a Play command", vm.uiState.value.streamPlayRequest?.second == true)
     }
 }
 

@@ -19,21 +19,22 @@
     <string name="capture_status_denied">Audio capture permission denied</string>
 
     <string name="capture_consent_sheet_title">Enable Live Audio Capture</string>
-    <string name="capture_consent_sheet_body">YouTube embeds do not expose subtitle files or lookahead audio directly. To hear the Japanese soundtrack and build fresh English captions while the video plays, Android requires Microphone access and a MediaProjection audio-capture confirmation.</string>
-    <string name="capture_consent_point_local">Audio stays in-memory on device only while capture is active and is sent solely in short slices to generate captions.</string>
+    <string name="capture_consent_sheet_body">Generate captions from the video playing in DialogueLens. Android requires Microphone permission and a MediaProjection capture confirmation to capture playback audio. Recording starts only after you approve both.</string>
+    <string name="capture_consent_point_local">Short audio slices are sent to the configured cloud transcription provider. Recent sample WAV files remain in memory for diagnostics.</string>
     <string name="capture_consent_point_unmuted">Keep the video unmuted while capturing so DialogueLens receives real speech instead of silence.</string>
-    <string name="capture_consent_point_1x">Captions arrive in real time as playback plays, without claiming unverified future lookahead.</string>
+    <string name="capture_consent_point_1x">Use normal (1×) playback speed. Captions arrive after each audio slice is recorded and processed; this listens during playback and does not scout ahead.</string>
     <string name="capture_consent_continue">Grant &amp; Start Capture</string>
     <string name="capture_consent_cancel">Not Now</string>
 
     <string name="capture_muted_banner_title">Video is muted</string>
-    <string name="capture_muted_banner_body">Unmute the YouTube player so AudioPlaybackCapture can hear spoken dialogue.</string>
+    <string name="capture_muted_banner_body">Unmute the video player so audio capture can hear spoken dialogue.</string>
     <string name="capture_unmute_now">Unmute</string>
 
-    <string name="diagnostics_capture_card_title">YouTube Audio Capture Bridge &amp; Proof</string>
+    <string name="diagnostics_capture_card_title">Playback Audio Capture &amp; Proof</string>
     <string name="diagnostics_uid_mode_label">UID Filter</string>
     <string name="diagnostics_uid_mode_same_app">Same App UID</string>
     <string name="diagnostics_uid_mode_all_media">All Media</string>
+    <string name="diagnostics_uid_mode_restart_hint">Stop Capture before changing the audio source filter, then start capture again.</string>
     <string name="diagnostics_slice_window_label">Slice Window</string>
     <string name="diagnostics_export_wav">Export Sample WAV</string>
     <string name="diagnostics_export_proof">Export Proof JSON</string>

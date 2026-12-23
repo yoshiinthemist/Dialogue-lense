@@ -52,6 +52,7 @@ class WebStreamSessionHolder {
     internal var lastAppliedPlayGeneration: Long = -1L
     internal var desiredPlaying: Boolean = false
     internal var lastHandledSeekSeq: Int = 0
+    internal var lastAppliedSeekGeneration: Long = -1L
     internal var lastHandledNavSeq: Int = 0
     internal var isolateVideoInViewport: Boolean = true
     internal var desiredMuted: Boolean = false
@@ -103,6 +104,7 @@ class WebStreamSessionHolder {
         lastAppliedPlayGeneration = -1L
         desiredPlaying = false
         lastHandledSeekSeq = 0
+        lastAppliedSeekGeneration = -1L
         temporarilyAllowedHosts.clear()
         navState = WebNavigationState()
     }
@@ -192,11 +194,15 @@ fun WebStreamPlayer(
         holder.webView?.evaluateJavascript("window.dlWebRate && window.dlWebRate($playbackSpeed);", null)
     }
 
-    LaunchedEffect(seekRequest, holder.bridgeReady) {
+    LaunchedEffect(seekRequest, holder.bridgeReady, holder.bridgeDocumentGeneration) {
         val req = seekRequest ?: return@LaunchedEffect
-        if (!holder.bridgeReady || req.first == holder.lastHandledSeekSeq) return@LaunchedEffect
+        if (!holder.bridgeReady) return@LaunchedEffect
+        if (req.first == holder.lastHandledSeekSeq &&
+            holder.lastAppliedSeekGeneration == holder.bridgeDocumentGeneration
+        ) return@LaunchedEffect
         holder.lastHandledSeekSeq = req.first
-        val seconds = req.second / 1000.0
+        holder.lastAppliedSeekGeneration = holder.bridgeDocumentGeneration
+        val seconds = req.second.coerceAtLeast(0L) / 1000.0
         holder.webView?.evaluateJavascript("window.dlWebSeek && window.dlWebSeek($seconds);", null)
     }
 
@@ -355,11 +361,39 @@ private fun createGuardedWebView(
                 )
         }
 
+        val sourceWebView = this
+        fun isCurrentDocument(documentGeneration: Long): Boolean =
+            holder.webView === sourceWebView && documentGeneration == holder.bridgeDocumentGeneration
+
         val bridge = object {
             @JavascriptInterface
-            fun onProgress(posMs: Long, durMs: Long, playing: Boolean) {
+            fun onProgress(posMs: Long, durMs: Long, playing: Boolean, documentGeneration: Long) {
                 if (posMs < 0L || durMs < 0L) return
-                mainHandler.post { holder.playbackCallback(posMs, durMs, playing) }
+                mainHandler.post {
+                    if (!isCurrentDocument(documentGeneration)) return@post
+                    val pageUrl = url.orEmpty().ifBlank { holder.navState.currentUrl }
+                    if (!isAuthorizedPageOrigin(pageUrl)) return@post
+                    holder.playbackCallback(posMs, durMs, playing)
+                }
+            }
+
+            @JavascriptInterface
+            fun onPlaybackDiagnostic(code: String, documentGeneration: Long) {
+                val message = when (code) {
+                    "" -> ""
+                    "play_blocked" -> "The page blocked Play. Open the page controls and tap its Play button."
+                    "media_unsupported" -> "The page's media could not be played in this browser."
+                    "play_failed" -> "The page could not start playback. Try its Play button or refresh."
+                    "play_timeout" -> "Playback has not started. Open the page controls and try Play."
+                    "embedded_player" -> "The embedded player is not accessible to app controls. Use the page's Play button."
+                    "video_missing" -> "No controllable video was found. Open the page controls and tap Play."
+                    "seek_failed" -> "The page could not seek to that position. Wait for the video to load, then try again."
+                    else -> return
+                }
+                mainHandler.post {
+                    if (!isCurrentDocument(documentGeneration)) return@post
+                    updateNavState { it.copy(playbackDiagnostic = message) }
+                }
             }
 
             @JavascriptInterface
@@ -563,6 +597,7 @@ private fun createGuardedWebView(
                     initialIsolate = holder.isolateVideoInViewport,
                     initialMuted = holder.desiredMuted,
                     initialPlaying = holder.desiredPlaying,
+                    documentGeneration = documentGeneration,
                 ),
                 {
                     if (view === holder.webView && documentGeneration == holder.bridgeDocumentGeneration) {
@@ -730,6 +765,8 @@ private fun createGuardedWebView(
                             canGoBack = view?.canGoBack() == true,
                             canGoForward = view?.canGoForward() == true,
                             isLoading = true,
+                            hasActiveVideo = false,
+                            playbackDiagnostic = "",
                             isAdRedirectSuspected = adHost,
                         )
                     }
@@ -802,24 +839,25 @@ private fun buildWebStreamHookScript(
     initialIsolate: Boolean,
     initialMuted: Boolean,
     initialPlaying: Boolean = false,
+    documentGeneration: Long = 0L,
 ): String {
     val safeSeedDomain = seedDomain.replace("'", "")
     return """
 (function() {
   var isScout = ${if (isScoutInstance) "true" else "false"};
+  var documentGeneration = $documentGeneration;
   var seedDomain = '$safeSeedDomain';
   window.__dlIsolateVideo = ${if (initialIsolate) "true" else "false"};
   window.__dlDesiredMuted = ${if (initialMuted || isScoutInstance) "true" else "false"};
-  window.__dlDesiredPlaying = ${if (initialPlaying) "true" else "false"};
   if (window.__dlWebHookInstalled) {
     if (window.dlWebSetMuted) window.dlWebSetMuted(window.__dlDesiredMuted);
     if (window.dlSetVideoIsolation) window.dlSetVideoIsolation(window.__dlIsolateVideo);
-    if (window.__dlDesiredPlaying && window.dlWebPlay) window.dlWebPlay();
     if (window.__dlScanTracks) window.__dlScanTracks();
     return;
   }
   window.__dlWebHookInstalled = true;
-  window.__dlHookVersion = 5;
+  window.__dlHookVersion = 6;
+  window.__dlDesiredPlaying = ${if (initialPlaying) "true" else "false"};
   window.__dlLastTrackSig = '';
   window.__dlLastDirectSrc = '';
   window.__dlLastMetaSig = '';
@@ -828,6 +866,14 @@ private fun buildWebStreamHookScript(
   window.__dlPlayGraceUntil = window.__dlDesiredPlaying ? (Date.now() + 3500) : 0;
   window.__dlPlayKickDeadline = window.__dlDesiredPlaying ? (Date.now() + 8000) : 0;
   window.__dlLastPlayKickAt = 0;
+  window.__dlPlayAttemptId = 0;
+  window.__dlPlaybackDiagnostic = '';
+  window.__dlPendingSeek = null;
+  window.__dlSeekAttemptTarget = null;
+  window.__dlSeekAttemptDeadline = 0;
+  window.__dlLastSeekAttemptAt = 0;
+  window.__dlLastPositionMs = 0;
+  window.__dlLastDurationMs = 0;
   window.__dlAudioCapStarted = false;
   window.__dlIsolatedTarget = null;
   window.__dlIsolatedMedia = null;
@@ -1354,11 +1400,16 @@ private fun buildWebStreamHookScript(
       stateEvents.forEach(function(name) { previous.removeEventListener(name, previousStateHandler); });
     }
     window.__dlAudioTarget = v;
+    // A rejected promise from a replaced element must not change the current player's state.
+    window.__dlPlayAttemptId += 1;
     window.__dlAudioPolicyHandler = null;
     window.__dlPlayStateHandler = null;
     if (!v) return;
     var handler = function() {
-      if (window.__dlAudioTarget === v) applyDesiredAudioState(v);
+      if (window.__dlAudioTarget === v) {
+        applyDesiredAudioState(v);
+        applyPendingSeek(v);
+      }
     };
     var stateHandler = function(ev) {
       if (window.__dlAudioTarget !== v) return;
@@ -1366,6 +1417,8 @@ private fun buildWebStreamHookScript(
       if (t === 'playing') {
         window.__dlHasPlayedOnce = true;
         window.__dlPlayGraceUntil = 0;
+        window.__dlPlayKickDeadline = 0;
+        reportPlaybackDiagnostic('');
       } else if (t === 'ended') {
         window.__dlDesiredPlaying = false;
         window.__dlPlayGraceUntil = 0;
@@ -1384,16 +1437,70 @@ private fun buildWebStreamHookScript(
     stateEvents.forEach(function(name) { v.addEventListener(name, stateHandler); });
   }
 
+  function reportPlaybackDiagnostic(code) {
+    if (window.__dlPlaybackDiagnostic === code) return;
+    window.__dlPlaybackDiagnostic = code;
+    try {
+      if (window.DialogueLensWeb && window.DialogueLensWeb.onPlaybackDiagnostic) {
+        window.DialogueLensWeb.onPlaybackDiagnostic(code, documentGeneration);
+      }
+    } catch (e) {}
+  }
+
+  function hasObservedPlayback(v) {
+    return !!v && !v.paused && !v.ended && !v.seeking && v.readyState >= 3;
+  }
+
+  function applyPendingSeek(v) {
+    if (!v || window.__dlPendingSeek === null || v.readyState < 1) return;
+    var nowMs = Date.now();
+    if (window.__dlSeekAttemptTarget !== v) {
+      window.__dlSeekAttemptTarget = v;
+      window.__dlSeekAttemptDeadline = nowMs + 8000;
+      window.__dlLastSeekAttemptAt = -Infinity;
+    }
+    if (nowMs >= window.__dlSeekAttemptDeadline) {
+      window.__dlPendingSeek = null;
+      reportPlaybackDiagnostic('seek_failed');
+      return;
+    }
+    if (nowMs - window.__dlLastSeekAttemptAt < 650) return;
+    window.__dlLastSeekAttemptAt = nowMs;
+    try {
+      v.currentTime = window.__dlPendingSeek;
+      // Consume this request once. Repeated scans and later media replacement must not rewind it.
+      window.__dlPendingSeek = null;
+      window.__dlSeekAttemptTarget = null;
+      if (window.__dlPlaybackDiagnostic === 'seek_failed') reportPlaybackDiagnostic('');
+    } catch (e) {
+      // Metadata may be present before the media accepts a seek. Retry within the bounded window.
+    }
+  }
+
   function kickWebVideoPlay(v) {
     if (!v) return;
     bindAudioTarget(v);
     applyDesiredAudioState(v);
     window.__dlLastPlayKickAt = Date.now();
+    var attemptId = ++window.__dlPlayAttemptId;
+    var onRejected = function(error) {
+      if (!window.__dlDesiredPlaying || window.__dlAudioTarget !== v ||
+          window.__dlPlayAttemptId !== attemptId || hasObservedPlayback(v)) return;
+      var name = error && error.name;
+      // Source changes can abort a pending play(). Only that transient case is retried automatically.
+      if (name === 'AbortError') return;
+      window.__dlPlayKickDeadline = 0;
+      window.__dlPlayGraceUntil = 0;
+      reportPlaybackDiagnostic(name === 'NotAllowedError' ? 'play_blocked' :
+        name === 'NotSupportedError' ? 'media_unsupported' : 'play_failed');
+    };
     if (typeof v.play === 'function') {
       try {
         var p = v.play();
-        if (p && typeof p.catch === 'function') p.catch(function() {});
-      } catch (e) {}
+        if (p && typeof p.catch === 'function') p.catch(onRejected);
+      } catch (e) { onRejected(e); }
+    } else {
+      onRejected(null);
     }
   }
 
@@ -1409,24 +1516,34 @@ private fun buildWebStreamHookScript(
     }
     bindAudioTarget(v);
     applyDesiredAudioState(v);
-    if (v && window.__dlDesiredPlaying && !v.ended) {
-      if (!v.paused) {
-        window.__dlHasPlayedOnce = true;
-      } else {
-        var nowMs = Date.now();
-        if (nowMs < window.__dlPlayKickDeadline && (nowMs - window.__dlLastPlayKickAt) >= 650) {
-          kickWebVideoPlay(v);
-        }
+    applyPendingSeek(v);
+    var nowMs = Date.now();
+    if (hasObservedPlayback(v)) {
+      window.__dlHasPlayedOnce = true;
+      window.__dlPlayKickDeadline = 0;
+      if (window.__dlPlaybackDiagnostic !== 'seek_failed') reportPlaybackDiagnostic('');
+    } else if (window.__dlDesiredPlaying && window.__dlPlayKickDeadline > 0) {
+      if (nowMs >= window.__dlPlayKickDeadline) {
+        window.__dlPlayKickDeadline = 0;
+        reportPlaybackDiagnostic(v ? 'play_timeout' : fallbackFrame ? 'embedded_player' : 'video_missing');
+      } else if (v && !v.ended && v.paused && nowMs - window.__dlLastPlayKickAt >= 650) {
+        kickWebVideoPlay(v);
       }
     }
-    if (!v || !window.DialogueLensWeb) return;
-    neutralizeClickShields(v);
-    var curMs = Math.round((v.currentTime || 0) * 1000);
-    var durMs = (isFinite(v.duration) && v.duration > 0) ? Math.round(v.duration * 1000) : 0;
-    var playing = (!v.paused && !v.ended) || (window.__dlDesiredPlaying && Date.now() < window.__dlPlayGraceUntil && !v.ended);
+    if (!window.DialogueLensWeb) return;
+    if (v) {
+      window.__dlLastPositionMs = Math.max(0, Math.round((v.currentTime || 0) * 1000));
+      window.__dlLastDurationMs = (isFinite(v.duration) && v.duration > 0) ? Math.round(v.duration * 1000) : 0;
+    }
+    var curMs = window.__dlLastPositionMs;
+    var durMs = window.__dlLastDurationMs;
+    // Intent and observed playback are separate: blocked Play, buffering, and missing video stop the clock.
+    var playing = hasObservedPlayback(v);
     try {
-      window.DialogueLensWeb.onProgress(curMs, durMs, playing);
+      window.DialogueLensWeb.onProgress(curMs, durMs, playing, documentGeneration);
     } catch (err) {}
+    if (!v) return;
+    neutralizeClickShields(v);
     harvestTextTracks(v);
     reportDirectSrc(v);
     if (isScout && !v.paused && curMs > 500) {
@@ -1444,6 +1561,8 @@ private fun buildWebStreamHookScript(
     window.__dlPlayGraceUntil = nowMs + 3500;
     window.__dlPlayKickDeadline = nowMs + 8000;
     window.__dlLastPlayKickAt = 0;
+    window.__dlPlayAttemptId += 1;
+    reportPlaybackDiagnostic('');
     var v = findPrimaryVideo();
     if (v) {
       kickWebVideoPlay(v);
@@ -1453,6 +1572,8 @@ private fun buildWebStreamHookScript(
     window.__dlDesiredPlaying = false;
     window.__dlPlayGraceUntil = 0;
     window.__dlPlayKickDeadline = 0;
+    window.__dlPlayAttemptId += 1;
+    reportPlaybackDiagnostic('');
     var v = findPrimaryVideo();
     if (v && v.pause) v.pause();
   };
@@ -1466,8 +1587,11 @@ private fun buildWebStreamHookScript(
   window.dlWebUnmute = function() { window.dlWebSetMuted(false); };
   window.dlWebRate = function(r) { var v = findPrimaryVideo(); if (v) v.playbackRate = r; };
   window.dlWebSeek = function(sec) {
+    if (typeof sec !== 'number' || !isFinite(sec) || sec < 0) return;
+    window.__dlPendingSeek = sec;
+    window.__dlSeekAttemptTarget = null;
     var v = findPrimaryVideo();
-    if (v) v.currentTime = sec;
+    applyPendingSeek(v);
     if (window.__dlDesiredPlaying) {
       var nowMs = Date.now();
       window.__dlPlayGraceUntil = nowMs + 3500;
