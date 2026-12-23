@@ -152,6 +152,8 @@ class PlaybackReadinessController(
     private var lastVerifiedLeadMs: Long = 0L
     private var measuredLatencyEmaMs: Long = 0L
     private var requiresCoverageGate: Boolean = true
+    private var baseRequiresCoverageGate: Boolean = true
+    private var liveCaptureModeActive: Boolean = false
 
     fun resetForMedia(
         initialPositionMs: Long,
@@ -161,7 +163,8 @@ class PlaybackReadinessController(
         playbackSpeed: Float = 1.0f,
         initialSeekGeneration: Long = 0L,
     ): PlaybackReadinessSnapshot {
-        this.requiresCoverageGate = requiresCoverageGate
+        this.baseRequiresCoverageGate = requiresCoverageGate
+        this.requiresCoverageGate = requiresCoverageGate && !liveCaptureModeActive
         this.userIntent = initialIntent
         this.playbackSpeed = playbackSpeed.coerceIn(0.25f, 3.0f)
         this.currentPositionMs = initialPositionMs.coerceAtLeast(0L)
@@ -195,6 +198,22 @@ class PlaybackReadinessController(
         } else {
             ((measuredLatencyEmaMs * 0.65) + (clamped * 0.35)).roundToLong()
         }
+    }
+
+    fun setLiveCaptureMode(active: Boolean): PlaybackReadinessSnapshot {
+        liveCaptureModeActive = active
+        requiresCoverageGate = baseRequiresCoverageGate && !liveCaptureModeActive
+        if (active && isBufferingState(state)) {
+            waitTimedOut = false
+            failureReason = ""
+            pendingAutoResume = null
+            state = if (userIntent == UserPlaybackIntent.PLAY) {
+                PlaybackReadinessState.WATCHING_WITHOUT_FULL_COVERAGE
+            } else {
+                PlaybackReadinessState.READY_PAUSED
+            }
+        }
+        return snapshot()
     }
 
     fun setPlaybackSpeed(speed: Float): PlaybackReadinessSnapshot {

@@ -68,21 +68,23 @@ class OnDeviceTranslatorService {
             return Result.success(events.associate { it.id to it.sourceText })
         }
 
-        val options = TranslatorOptions.Builder()
-            .setSourceLanguage(srcCode)
-            .setTargetLanguage(tgtCode)
-            .build()
-        val translator = Translation.getClient(options)
+        var translator: com.google.mlkit.nl.translate.Translator? = null
         return try {
+            val options = TranslatorOptions.Builder()
+                .setSourceLanguage(srcCode)
+                .setTargetLanguage(tgtCode)
+                .build()
+            val client = Translation.getClient(options)
+            translator = client
             withTimeout(30_000L) {
                 val conditions = DownloadConditions.Builder().build()
-                translator.downloadModelIfNeeded(conditions).awaitTask()
+                client.downloadModelIfNeeded(conditions).awaitTask()
                 val out = mutableMapOf<String, String>()
                 for (evt in events) {
                     val src = evt.sourceText.trim()
                     if (src.isBlank()) continue
                     val translated = runCatching {
-                        translator.translate(src).awaitTask()
+                        client.translate(src).awaitTask()
                     }.getOrNull()
                     if (!translated.isNullOrBlank()) {
                         out[evt.id] = translated.trim()
@@ -96,7 +98,7 @@ class OnDeviceTranslatorService {
             Log.e(TAG, "Offline ML Kit translation failed ($srcCode -> $tgtCode)", e)
             Result.failure(e)
         } finally {
-            runCatching { translator.close() }
+            runCatching { translator?.close() }
         }
     }
 }

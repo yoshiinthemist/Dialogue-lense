@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -40,6 +41,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
@@ -62,6 +64,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -107,6 +110,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.BuildConfig
 import com.example.data.ai.AppCheckDiagnostics
 import com.example.data.ai.ScoutHeartbeatStatus
+import com.example.data.ai.TranslationProvider
 import com.example.data.model.BubbleVisualStyle
 import com.example.data.model.CaptionDisplayMode
 import com.example.data.model.DialogueLensProject
@@ -147,9 +151,27 @@ import com.example.ui.theme.ConfidenceHighColor
 import com.example.ui.theme.LensAmber
 import com.example.ui.theme.LensMint
 import com.example.ui.theme.LensSky
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.core.content.ContextCompat
+import com.example.R
+import com.example.domain.audio.PlaybackCaptureState
+import com.example.domain.audio.PlaybackCaptureStatus
 import com.example.ui.theme.NonSpeakerBubbleWhite
 import com.example.ui.theme.SpeakerAccentPalette
 import com.example.ui.theme.UnknownSpeakerGray
+import com.example.ui.theme.WarmAmber
 import kotlinx.coroutines.delay
 
 private data class PendingSubtitleExport(
@@ -181,6 +203,18 @@ fun DialogueLensScreen(
     DisposableEffect(scoutSessionHolder) {
         onDispose {
             scoutSessionHolder.dispose()
+        }
+    }
+
+    val youtubeSessionHolder = remember(
+        state.project.id,
+        state.project.videoSource.youtubeVideoId.orEmpty(),
+    ) {
+        com.example.ui.player.YouTubeSessionHolder()
+    }
+    DisposableEffect(youtubeSessionHolder) {
+        onDispose {
+            youtubeSessionHolder.dispose()
         }
     }
 
@@ -278,6 +312,123 @@ fun DialogueLensScreen(
         contract = ActivityResultContracts.CreateDocument("text/plain")
     ) { uri ->
         if (uri != null) viewModel.exportPreparedSubtitlesToUri(uri)
+    }
+
+    val context = LocalContext.current
+    val mediaProjectionManager = remember(context) {
+        context.getSystemService(MediaProjectionManager::class.java)
+    }
+    val mediaProjectionConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        viewModel.onMediaProjectionConsentResult(result.resultCode, result.data)
+    }
+
+    fun launchMediaProjectionConsent() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            viewModel.onAudioCapturePermissionDenied(context.getString(R.string.capture_status_unsupported))
+            return
+        }
+        val consentIntent = mediaProjectionManager?.createScreenCaptureIntent()
+        if (consentIntent == null) {
+            viewModel.onAudioCapturePermissionDenied("MediaProjection service unavailable on this device")
+            return
+        }
+        mediaProjectionConsentLauncher.launch(consentIntent)
+    }
+
+    val capturePermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        val hasMic = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasMic) {
+            launchMediaProjectionConsent()
+        } else {
+            viewModel.onAudioCapturePermissionDenied(context.getString(R.string.capture_status_denied))
+        }
+    }
+
+    fun beginAudioCaptureConsentFlow() {
+        val needed = buildList {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        if (needed.isEmpty()) {
+            launchMediaProjectionConsent()
+        } else {
+            capturePermissionsLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    val exportCapturedWavLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("audio/wav")
+    ) { uri ->
+        if (uri != null) {
+            val captured = viewModel.getLatestCapturedWavBytes()
+            if (captured != null) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(captured.second)
+                    }
+                }
+            }
+        }
+    }
+
+    val exportCaptureProofLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            val json = viewModel.buildAudioCaptureProofJson()
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(json.toByteArray(Charsets.UTF_8))
+                }
+            }
+        }
+    }
+
+    fun triggerExportCapturedWav() {
+        val latest = state.playbackCaptureState.latestArtifact
+        val vid = (latest?.videoId ?: state.project.videoSource.youtubeVideoId.orEmpty()).ifBlank { "youtube" }
+        val startSec = (latest?.mediaStartMs ?: 0L) / 1000L
+        exportCapturedWavLauncher.launch("dialoguelens_${vid}_${startSec}s.wav")
+    }
+
+    fun triggerExportCaptureProofJson() {
+        val vid = state.project.videoSource.youtubeVideoId.orEmpty().ifBlank { "youtube" }
+        exportCaptureProofLauncher.launch("dialoguelens_${vid}_capture_proof.json")
+    }
+
+    fun copyDiagnosticsSnapshotToClipboard() {
+        val report = viewModel.buildShareableDiagnosticsReport()
+        val cm = context.getSystemService(ClipboardManager::class.java)
+        cm?.setPrimaryClip(ClipData.newPlainText("DialogueLens Diagnostics", report))
+        viewModel.notifyDiagnosticsCopied()
+    }
+
+    fun shareDiagnosticsSnapshot() {
+        val report = viewModel.buildShareableDiagnosticsReport()
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "DialogueLens Diagnostics")
+            putExtra(Intent.EXTRA_TEXT, report)
+        }
+        runCatching {
+            context.startActivity(Intent.createChooser(sendIntent, "Share DialogueLens Diagnostics"))
+        }
     }
 
     fun launchSafSubtitleExport(
@@ -475,6 +626,7 @@ fun DialogueLensScreen(
                 onYouTubeCaptionTrackStatus = viewModel::onYouTubeCaptionTrackStatus,
                 onYouTubeEmbedFallback = viewModel::onYouTubeEmbedFallback,
                 onYouTubeTimedTextCaptured = viewModel::onYouTubeTimedTextCaptured,
+                onYouTubeAdStateChanged = viewModel::onYouTubeAdStateChanged,
                 onWebStreamPlaybackState = viewModel::onWebStreamPlaybackState,
                 onWebStreamCapturedCaptions = viewModel::onWebStreamCapturedCaptions,
                 onWebStreamPageMetadata = viewModel::onWebStreamPageMetadata,
@@ -483,6 +635,7 @@ fun DialogueLensScreen(
                 scoutWebNavCommand = state.scoutWebNavCommand,
                 onScoutWebNavChanged = viewModel::onScoutWebNavChanged,
                 scoutSessionHolder = scoutSessionHolder,
+                youtubeSessionHolder = youtubeSessionHolder,
                 showScoutBrowserModal = state.showScoutBrowserModal,
                 onScoutYouTubePlaybackState = viewModel::onScoutYouTubePlaybackState,
                 onScoutWebStreamPlaybackState = viewModel::onScoutWebStreamPlaybackState,
@@ -878,6 +1031,7 @@ fun DialogueLensScreen(
                                     onOpenAttachSrt = { showImportSheet = true },
                                     onSelectQuotaMode = viewModel::setQuotaSaverMode,
                                     onSwitchToZeroCloud = viewModel::switchToZeroCloudFallback,
+                                    onCopyDiagnostics = ::copyDiagnosticsSnapshotToClipboard,
                                 )
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                                 TimelineSubtitleEditor(
@@ -928,8 +1082,18 @@ fun DialogueLensScreen(
                                     sentinelSnapshot = state.sentinelSnapshot,
                                     releaseSnapshot = state.releaseSnapshot,
                                     youtubeCapabilities = state.youtubeCapabilities,
+                                    playbackCaptureState = state.playbackCaptureState,
                                     onInspectChapterNow = viewModel::inspectChapterNow,
                                     onResetStabilityDiagnostics = viewModel::resetVisualStabilityDiagnostics,
+                                    onStartAudioCapture = viewModel::openAudioCaptureConsentSheet,
+                                    onStopAudioCapture = viewModel::stopAudioPlaybackCapture,
+                                    onSelectCaptureUidMode = viewModel::setAudioCaptureUidFilterMode,
+                                    onSelectCaptureSliceSec = viewModel::setAudioCaptureSliceDurationSec,
+                                    onExportCapturedWav = ::triggerExportCapturedWav,
+                                    onExportCaptureProofJson = ::triggerExportCaptureProofJson,
+                                    onCopyDiagnosticsReport = ::copyDiagnosticsSnapshotToClipboard,
+                                    onShareDiagnosticsReport = ::shareDiagnosticsSnapshot,
+                                    onBuildDiagnosticsReport = viewModel::buildShareableDiagnosticsReport,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .weight(1f),
@@ -998,6 +1162,7 @@ fun DialogueLensScreen(
                                             onYouTubeCaptionTrackStatus = viewModel::onYouTubeCaptionTrackStatus,
                                             onYouTubeEmbedFallback = viewModel::onYouTubeEmbedFallback,
                                             onYouTubeTimedTextCaptured = viewModel::onYouTubeTimedTextCaptured,
+                                            onYouTubeAdStateChanged = viewModel::onYouTubeAdStateChanged,
                                             onWebStreamPlaybackState = viewModel::onWebStreamPlaybackState,
                                             onWebStreamCapturedCaptions = viewModel::onWebStreamCapturedCaptions,
                                             onWebStreamPageMetadata = viewModel::onWebStreamPageMetadata,
@@ -1006,6 +1171,7 @@ fun DialogueLensScreen(
                                             scoutWebNavCommand = state.scoutWebNavCommand,
                                             onScoutWebNavChanged = viewModel::onScoutWebNavChanged,
                                             scoutSessionHolder = scoutSessionHolder,
+                                            youtubeSessionHolder = youtubeSessionHolder,
                                             showScoutBrowserModal = state.showScoutBrowserModal,
                                             onScoutYouTubePlaybackState = viewModel::onScoutYouTubePlaybackState,
                                             onScoutWebStreamPlaybackState = viewModel::onScoutWebStreamPlaybackState,
@@ -1083,6 +1249,19 @@ fun DialogueLensScreen(
                                             showDrawerTriggers = false,
                                         )
 
+                                        if (state.project.videoSource.kind == VideoSourceKind.YOUTUBE_COMPLIANT) {
+                                            YouTubeAudioCaptureBar(
+                                                captureState = state.playbackCaptureState,
+                                                isPlayerMuted = state.isMuted,
+                                                onStartCapture = viewModel::openAudioCaptureConsentSheet,
+                                                onStopCapture = viewModel::stopAudioPlaybackCapture,
+                                                onUnmutePlayer = viewModel::toggleMute,
+                                                onOpenProofDiagnostics = {
+                                                    inspectorTabRequest = InspectorTab.DIAGNOSTICS
+                                                },
+                                            )
+                                        }
+
                                         if (state.project.videoSource.kind == VideoSourceKind.WEB_STREAM) {
                                             WebBrowserControlStrip(
                                                 seedUrl = state.project.videoSource.uriString,
@@ -1145,8 +1324,18 @@ fun DialogueLensScreen(
                                         sentinelSnapshot = state.sentinelSnapshot,
                                         releaseSnapshot = state.releaseSnapshot,
                                         youtubeCapabilities = state.youtubeCapabilities,
+                                        playbackCaptureState = state.playbackCaptureState,
                                         onInspectChapterNow = viewModel::inspectChapterNow,
                                         onResetStabilityDiagnostics = viewModel::resetVisualStabilityDiagnostics,
+                                        onStartAudioCapture = viewModel::openAudioCaptureConsentSheet,
+                                        onStopAudioCapture = viewModel::stopAudioPlaybackCapture,
+                                        onSelectCaptureUidMode = viewModel::setAudioCaptureUidFilterMode,
+                                        onSelectCaptureSliceSec = viewModel::setAudioCaptureSliceDurationSec,
+                                        onExportCapturedWav = ::triggerExportCapturedWav,
+                                        onExportCaptureProofJson = ::triggerExportCaptureProofJson,
+                                        onCopyDiagnosticsReport = ::copyDiagnosticsSnapshotToClipboard,
+                                        onShareDiagnosticsReport = ::shareDiagnosticsSnapshot,
+                                        onBuildDiagnosticsReport = viewModel::buildShareableDiagnosticsReport,
                                         modifier = Modifier
                                             .weight(1f)
                                             .fillMaxHeight(),
@@ -1210,6 +1399,7 @@ fun DialogueLensScreen(
                                         onYouTubeCaptionTrackStatus = viewModel::onYouTubeCaptionTrackStatus,
                                         onYouTubeEmbedFallback = viewModel::onYouTubeEmbedFallback,
                                         onYouTubeTimedTextCaptured = viewModel::onYouTubeTimedTextCaptured,
+                                        onYouTubeAdStateChanged = viewModel::onYouTubeAdStateChanged,
                                         onWebStreamPlaybackState = viewModel::onWebStreamPlaybackState,
                                         onWebStreamCapturedCaptions = viewModel::onWebStreamCapturedCaptions,
                                         onWebStreamPageMetadata = viewModel::onWebStreamPageMetadata,
@@ -1218,6 +1408,7 @@ fun DialogueLensScreen(
                                         scoutWebNavCommand = state.scoutWebNavCommand,
                                         onScoutWebNavChanged = viewModel::onScoutWebNavChanged,
                                         scoutSessionHolder = scoutSessionHolder,
+                                        youtubeSessionHolder = youtubeSessionHolder,
                                         showScoutBrowserModal = state.showScoutBrowserModal,
                                         onScoutYouTubePlaybackState = viewModel::onScoutYouTubePlaybackState,
                                         onScoutWebStreamPlaybackState = viewModel::onScoutWebStreamPlaybackState,
@@ -1296,6 +1487,20 @@ fun DialogueLensScreen(
                                         onHealThisMoment = { viewModel.markHealBeaconAtCurrentTime() },
                                         onInspectHealBeacon = viewModel::inspectHealBeacon,
                                     )
+
+                                    if (state.project.videoSource.kind == VideoSourceKind.YOUTUBE_COMPLIANT) {
+                                        YouTubeAudioCaptureBar(
+                                            captureState = state.playbackCaptureState,
+                                            isPlayerMuted = state.isMuted,
+                                            onStartCapture = viewModel::openAudioCaptureConsentSheet,
+                                            onStopCapture = viewModel::stopAudioPlaybackCapture,
+                                            onUnmutePlayer = viewModel::toggleMute,
+                                            onOpenProofDiagnostics = {
+                                                inspectorTabRequest = InspectorTab.DIAGNOSTICS
+                                                viewModel.selectDestination(AppDestination.STUDIO)
+                                            },
+                                        )
+                                    }
 
                                     if (state.project.videoSource.kind == VideoSourceKind.WEB_STREAM) {
                                         WebBrowserControlStrip(
@@ -1393,6 +1598,7 @@ fun DialogueLensScreen(
                     },
                     onSelectQuotaMode = viewModel::setQuotaSaverMode,
                     onSwitchToZeroCloud = viewModel::switchToZeroCloudFallback,
+                    onCopyDiagnostics = ::copyDiagnosticsSnapshotToClipboard,
                 )
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
@@ -1448,8 +1654,21 @@ fun DialogueLensScreen(
                     sentinelSnapshot = state.sentinelSnapshot,
                     releaseSnapshot = state.releaseSnapshot,
                     youtubeCapabilities = state.youtubeCapabilities,
+                    playbackCaptureState = state.playbackCaptureState,
                     onInspectChapterNow = viewModel::inspectChapterNow,
                     onResetStabilityDiagnostics = viewModel::resetVisualStabilityDiagnostics,
+                    onStartAudioCapture = {
+                        showToolsDrawer = false
+                        viewModel.openAudioCaptureConsentSheet()
+                    },
+                    onStopAudioCapture = viewModel::stopAudioPlaybackCapture,
+                    onSelectCaptureUidMode = viewModel::setAudioCaptureUidFilterMode,
+                    onSelectCaptureSliceSec = viewModel::setAudioCaptureSliceDurationSec,
+                    onExportCapturedWav = ::triggerExportCapturedWav,
+                    onExportCaptureProofJson = ::triggerExportCaptureProofJson,
+                    onCopyDiagnosticsReport = ::copyDiagnosticsSnapshotToClipboard,
+                    onShareDiagnosticsReport = ::shareDiagnosticsSnapshot,
+                    onBuildDiagnosticsReport = viewModel::buildShareableDiagnosticsReport,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
@@ -1474,6 +1693,18 @@ fun DialogueLensScreen(
             currentProject = state.project,
             savedProjects = state.savedProjects,
             exportProgress = state.exportProgress,
+            openAiFallbackEnabled = state.openAiFallbackEnabled,
+            openAiBackendUrl = state.openAiBackendUrl,
+            openAiSpendingCapUsd = state.openAiSpendingCapUsd,
+            openAiSpentUsd = state.openAiSpentUsd,
+            openAiBackendConfigured = state.openAiBackendConfigured,
+            openAiCapReached = state.openAiCapReached,
+            openAiFallbackStatusMessage = state.openAiFallbackStatusMessage,
+            onUpdateOpenAiBackendUrl = viewModel::updateOpenAiBackendUrl,
+            onUpdateOpenAiSpendingCapUsd = viewModel::updateOpenAiSpendingCapUsd,
+            onRequestEnableOpenAiFallback = viewModel::requestEnableOpenAiFallback,
+            onDisableOpenAiFallback = viewModel::disableOpenAiFallback,
+            onRefreshOpenAiStatus = viewModel::refreshOpenAiBackendStatus,
             onDismiss = { showPrivacySheet = false },
             onExportProjectJson = {
                 val safeName = state.project.title.replace(Regex("[^A-Za-z0-9_-]"), "_").take(24)
@@ -1519,6 +1750,38 @@ fun DialogueLensScreen(
         )
     }
 
+    if (state.showOpenAiFallbackConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissOpenAiFallbackConfirmDialog,
+            title = { Text(stringResource(R.string.openai_fallback_confirm_title)) },
+            text = {
+                Text(
+                    stringResource(
+                        R.string.openai_fallback_confirm_body,
+                        state.openAiBackendUrl.ifBlank { "AI Studio Secrets" },
+                        state.openAiSpendingCapUsd,
+                    ),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = viewModel::confirmEnableOpenAiFallback,
+                    modifier = Modifier.testTag("openai_confirm_enable_button"),
+                ) {
+                    Text(stringResource(R.string.openai_fallback_confirm_action))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = viewModel::dismissOpenAiFallbackConfirmDialog,
+                    modifier = Modifier.testTag("openai_cancel_enable_button"),
+                ) {
+                    Text(stringResource(R.string.openai_fallback_cancel_action))
+                }
+            },
+        )
+    }
+
     if (showStyleSheet) {
         BalloonStyleSheet(
             settings = state.styleSettings,
@@ -1542,6 +1805,17 @@ fun DialogueLensScreen(
             onUpdateProblemHint = viewModel::updateHealBeaconProblemHint,
         )
     }
+
+    if (state.showAudioCaptureConsentSheet) {
+        AudioCaptureConsentSheet(
+            isPlayerMuted = state.isMuted,
+            onDismiss = viewModel::dismissAudioCaptureConsentSheet,
+            onConfirmConsent = {
+                viewModel.dismissAudioCaptureConsentSheet()
+                beginAudioCaptureConsentFlow()
+            },
+        )
+    }
 }
 
 @Composable
@@ -1556,9 +1830,12 @@ private fun QuietScoutTopPill(
     val isWorking = cap is ScoutCaptionState.FetchingCaptions || cap is ScoutCaptionState.AiTranscribing || isReconnecting
     val isReady = cap is ScoutCaptionState.Ready || state.project.dialogueEvents.isNotEmpty()
     val isPartial = cap is ScoutCaptionState.Ready && cap.sourceLabel.contains("Partial", ignoreCase = true)
+    val isOpenAiFallbackActive = state.translationProvider == TranslationProvider.OPENAI_FALLBACK ||
+        state.statusBanner == "Using OpenAI fallback."
     val accent = when {
         isError -> LensAmber
         isReconnecting -> LensAmber
+        isOpenAiFallbackActive -> LensSky
         isPartial -> LensAmber
         isWorking -> LensSky
         isReady -> LensMint
@@ -1566,6 +1843,7 @@ private fun QuietScoutTopPill(
     }
     val verifiedPct = (state.coverageSummary.verifiedFraction * 100).toInt()
     val label = when {
+        isOpenAiFallbackActive -> "OpenAI"
         cap is ScoutCaptionState.Error && cap.isQuotaExhausted -> "Credits"
         hb.status == ScoutHeartbeatStatus.RECONNECTING -> "Retry ${hb.retryAttempt}/${hb.maxRetries}"
         cap is ScoutCaptionState.Error && cap.isPausedMidVideo -> "Resume"
@@ -1801,7 +2079,15 @@ private fun ToolsQuickSettingsHeader(
     onOpenAttachSrt: () -> Unit,
     onSelectQuotaMode: (QuotaSaverMode) -> Unit,
     onSwitchToZeroCloud: () -> Unit,
+    onCopyDiagnostics: () -> Unit = {},
 ) {
+    var copiedHeaderDiag by remember { mutableStateOf(false) }
+    LaunchedEffect(copiedHeaderDiag) {
+        if (copiedHeaderDiag) {
+            delay(2_200L)
+            copiedHeaderDiag = false
+        }
+    }
     val labelActive = state.styleSettings.labelMode != SpeakerLabelMode.OFF
     val namesChipLabel = when (state.styleSettings.labelMode) {
         SpeakerLabelMode.AUTO_FIRST_10 -> "Names: 1st 10"
@@ -1909,6 +2195,28 @@ private fun ToolsQuickSettingsHeader(
                     Icon(Icons.Filled.PrivacyTip, contentDescription = null, modifier = Modifier.size(15.dp))
                 },
                 modifier = Modifier.testTag("privacy_export_button"),
+            )
+
+            FilterChip(
+                selected = copiedHeaderDiag,
+                onClick = {
+                    onCopyDiagnostics()
+                    copiedHeaderDiag = true
+                },
+                label = { Text(if (copiedHeaderDiag) "Copied!" else "Copy Diagnostics", fontSize = 12.sp) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (copiedHeaderDiag) Icons.Filled.CheckCircle else Icons.Filled.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = LensMint,
+                    selectedLabelColor = CinemaObsidian,
+                    selectedLeadingIconColor = CinemaObsidian,
+                ),
+                modifier = Modifier.testTag("studio_copy_diagnostics_button"),
             )
         }
 
@@ -2148,6 +2456,242 @@ private fun StatusBannerStrip(
                             modifier = Modifier.size(16.dp),
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun YouTubeAudioCaptureBar(
+    captureState: PlaybackCaptureState,
+    isPlayerMuted: Boolean,
+    onStartCapture: () -> Unit,
+    onStopCapture: () -> Unit,
+    onUnmutePlayer: () -> Unit,
+    onOpenProofDiagnostics: () -> Unit,
+) {
+    val accent = when {
+        captureState.isCaptureActive && isPlayerMuted -> WarmAmber
+        captureState.status == PlaybackCaptureStatus.LISTENING -> LensMint
+        captureState.status == PlaybackCaptureStatus.SILENT_WARNING ||
+            captureState.status == PlaybackCaptureStatus.PAUSED_OR_AD -> WarmAmber
+        captureState.status == PlaybackCaptureStatus.PERMISSION_DENIED ||
+            captureState.status == PlaybackCaptureStatus.ERROR ||
+            captureState.status == PlaybackCaptureStatus.REVOKED -> LensAmber
+        else -> LensSky
+    }
+    Surface(
+        color = CinemaSurface,
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.35f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("youtube_audio_capture_bar"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .clickable(onClick = onOpenProofDiagnostics)
+                        .testTag("watch_open_capture_proof_button"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(accent)
+                    )
+                    Column {
+                        Text(
+                            text = if (captureState.isCaptureActive && isPlayerMuted) {
+                                stringResource(R.string.capture_muted_banner_title)
+                            } else if (captureState.verifiedSliceCount > 0 && !captureState.isCaptureActive) {
+                                "${captureState.verifiedSliceCount} WAV slice(s) · ${captureState.statusMessage}"
+                            } else {
+                                captureState.statusMessage
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (captureState.latestArtifact != null) {
+                            Text(
+                                text = "Last WAV ${captureState.latestArtifact.wavByteCount / 1024}KB · sha:${captureState.latestArtifact.sha256Prefix}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (captureState.isCaptureActive && isPlayerMuted) {
+                        OutlinedButton(
+                            onClick = onUnmutePlayer,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("watch_unmute_capture_button"),
+                        ) {
+                            Text(stringResource(R.string.capture_unmute_now), fontSize = 11.5.sp)
+                        }
+                    }
+                    FilterChip(
+                        selected = captureState.isCaptureActive,
+                        onClick = {
+                            if (captureState.isCaptureActive) onStopCapture() else onStartCapture()
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (captureState.isCaptureActive) Icons.Filled.Stop else Icons.Filled.GraphicEq,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = stringResource(
+                                    if (captureState.isCaptureActive) R.string.capture_action_stop else R.string.capture_action_start,
+                                ),
+                                fontSize = 11.5.sp,
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = accent.copy(alpha = 0.22f),
+                            selectedLabelColor = accent,
+                            selectedLeadingIconColor = accent,
+                        ),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("watch_audio_capture_button"),
+                    )
+                }
+            }
+            if (captureState.isCaptureActive) {
+                LinearProgressIndicator(
+                    progress = { (captureState.liveRmsLevel * 12f).coerceIn(0f, 1f) },
+                    color = accent,
+                    trackColor = CinemaElevated,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AudioCaptureConsentSheet(
+    isPlayerMuted: Boolean,
+    onDismiss: () -> Unit,
+    onConfirmConsent: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = CinemaSurface,
+        modifier = Modifier.testTag("audio_capture_consent_sheet"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.capture_consent_sheet_title),
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = stringResource(R.string.capture_consent_sheet_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Surface(
+                color = CinemaElevated,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, LensSky.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "• " + stringResource(R.string.capture_consent_point_local),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "• " + stringResource(R.string.capture_consent_point_unmuted),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "• " + stringResource(R.string.capture_consent_point_1x),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
+            if (isPlayerMuted) {
+                Surface(
+                    color = WarmAmber.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, WarmAmber.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = stringResource(R.string.capture_muted_banner_body),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = WarmAmber,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("audio_capture_consent_cancel_button"),
+                ) {
+                    Text(stringResource(R.string.capture_consent_cancel))
+                }
+                Spacer(Modifier.width(8.dp))
+                Button(
+                    onClick = onConfirmConsent,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("audio_capture_consent_confirm_button"),
+                ) {
+                    Text(stringResource(R.string.capture_consent_continue))
                 }
             }
         }

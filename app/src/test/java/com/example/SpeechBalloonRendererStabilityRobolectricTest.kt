@@ -193,4 +193,57 @@ class SpeechBalloonRendererStabilityRobolectricTest {
             snap.renderedLargeJumps,
         )
     }
+
+    @Test
+    fun speechBubblePathsDrawOnlySmallTriangleTowardDistantSpeakerWithRestInvisible() {
+        val bodyRect = androidx.compose.ui.geometry.Rect(0f, 0f, 220f, 68f)
+        val distantSpeaker = androidx.compose.ui.geometry.Offset(620f, 380f)
+        val aimAngle = kotlin.math.atan2(
+            (distantSpeaker.y - bodyRect.center.y).toDouble(),
+            (distantSpeaker.x - bodyRect.center.x).toDouble(),
+        ).toFloat()
+        val maxTriangleReachPx = 32f
+
+        val normalPath = com.example.ui.player.buildPointedSpeechPath(
+            bodyRect = bodyRect,
+            showPointerTail = true,
+            aimAngleRad = aimAngle,
+            target = distantSpeaker,
+            cornerFraction = 0.28f,
+            isManga = false,
+            isCinemaSubtle = false,
+            mouthClearancePx = 28f,
+            maxTailReachPx = maxTriangleReachPx,
+            minTailReachPx = 24f,
+            halfThroatOverridePx = 14f,
+        )
+        val normalBounds = normalPath.getBounds()
+        assertTrue(
+            "Small triangle should protrude outside bubble toward distant speaker (bottom=${normalBounds.bottom})",
+            normalBounds.bottom > bodyRect.bottom + 8f || normalBounds.right > bodyRect.right + 8f,
+        )
+        assertTrue(
+            "Remaining stretch toward speaker must stay invisible (bottom=${normalBounds.bottom}, right=${normalBounds.right})",
+            normalBounds.bottom <= bodyRect.bottom + maxTriangleReachPx + 2f &&
+                normalBounds.right <= bodyRect.right + maxTriangleReachPx + 2f,
+        )
+
+        val shoutPath = com.example.ui.player.buildJitteredShoutPath(
+            bodyRect = bodyRect,
+            showPointerTail = true,
+            aimAngleRad = aimAngle,
+            target = distantSpeaker,
+            spikeAmplitudePx = 6f,
+            jitterPhase = 0f,
+            mouthClearancePx = 28f,
+            maxTailReachPx = maxTriangleReachPx,
+            minTailReachPx = 24f,
+        )
+        val shoutBounds = shoutPath.getBounds()
+        assertTrue(
+            "Shout bubble triangle must stay compact toward distant speaker (bottom=${shoutBounds.bottom}, right=${shoutBounds.right})",
+            shoutBounds.bottom <= bodyRect.bottom + maxTriangleReachPx + 30f &&
+                shoutBounds.right <= bodyRect.right + maxTriangleReachPx + 30f,
+        )
+    }
 }

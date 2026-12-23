@@ -19,8 +19,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Info
@@ -41,9 +43,12 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,8 +57,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.data.model.DialogueLensProject
 import com.example.data.model.ProcessingQualityMode
 import com.example.data.model.SubtitleSourceKind
@@ -239,10 +247,11 @@ fun MediaImportSheet(
                 )
             }
 
-            if (selectedVideoUri == null && selectedSubtitleUri != null) {
+            val currentSubtitleUri = selectedSubtitleUri
+            if (selectedVideoUri == null && currentSubtitleUri != null) {
                 OutlinedButton(
                     onClick = {
-                        onAttachSubtitleOnly(selectedSubtitleUri!!, selectedSubtitleName)
+                        onAttachSubtitleOnly(currentSubtitleUri, selectedSubtitleName)
                         onDismiss()
                     },
                     modifier = Modifier.fillMaxWidth(),
@@ -318,7 +327,7 @@ fun MediaImportSheet(
                             )
                             Text(
                                 text = when {
-                                    isDrmBlocked -> "${resolvedMedia?.providerName ?: "DRM Service"} · Not Supported"
+                                    isDrmBlocked -> "${resolvedMedia.providerName} · Not Supported"
                                     extractedYoutubeId != null -> "YouTube Video ID: $extractedYoutubeId"
                                     isDirectStream -> "Direct Media Stream (Native Player)"
                                     normalizedWebUrl != null -> "HTML5 Web Embed Ready"
@@ -331,15 +340,15 @@ fun MediaImportSheet(
                         Text(
                             text = when {
                                 isDrmBlocked ->
-                                    resolvedMedia?.userNotice?.ifBlank {
+                                    resolvedMedia.userNotice.ifBlank {
                                         "This service uses DRM protection. DialogueLens respects DRM and cannot read or play protected streams."
-                                    } ?: "DRM-protected streams are not supported."
+                                    }
                                 extractedYoutubeId != null ->
                                     "Plays via YouTube's official embedded IFrame player. Attach SRT/VTT or paste transcript below for spatial balloons (creators can restrict embedding on specific uploads)."
                                 isDirectStream ->
-                                    resolvedMedia?.userNotice?.ifBlank {
+                                    resolvedMedia.userNotice.ifBlank {
                                         "Plays directly in the native player with full playback sync, audio transcription, live face tracking, and Heal Beacon support."
-                                    } ?: "Direct media stream ready."
+                                    }
                                 normalizedWebUrl != null ->
                                     resolvedMedia?.userNotice?.ifBlank {
                                         "Opens in Web Cinema: captures available HTML5 captions and overlays speaker-aware bubbles. Cross-origin sites may limit audio extraction."
@@ -537,6 +546,18 @@ fun ProjectAndPrivacySheet(
     currentProject: DialogueLensProject,
     savedProjects: List<DialogueLensProject>,
     exportProgress: Float? = null,
+    openAiFallbackEnabled: Boolean = false,
+    openAiBackendUrl: String = "",
+    openAiSpendingCapUsd: Float = 2.0f,
+    openAiSpentUsd: Double = 0.0,
+    openAiBackendConfigured: Boolean = false,
+    openAiCapReached: Boolean = false,
+    openAiFallbackStatusMessage: String = "",
+    onUpdateOpenAiBackendUrl: (String) -> Unit = {},
+    onUpdateOpenAiSpendingCapUsd: (Float) -> Unit = {},
+    onRequestEnableOpenAiFallback: () -> Unit = {},
+    onDisableOpenAiFallback: () -> Unit = {},
+    onRefreshOpenAiStatus: () -> Unit = {},
     onDismiss: () -> Unit,
     onExportProjectJson: () -> Unit,
     onExportSrt: () -> Unit,
@@ -549,7 +570,24 @@ fun ProjectAndPrivacySheet(
     onDeleteCurrentProject: () -> Unit,
     onWipeAllProjects: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    var draftBackendUrl by remember(openAiBackendUrl) { mutableStateOf(openAiBackendUrl) }
+    var draftCapText by remember(openAiSpendingCapUsd) {
+        mutableStateOf(String.format(java.util.Locale.US, "%.2f", openAiSpendingCapUsd))
+    }
+    LaunchedEffect(openAiBackendUrl) {
+        if (draftBackendUrl != openAiBackendUrl) {
+            draftBackendUrl = openAiBackendUrl
+        }
+    }
+    LaunchedEffect(openAiSpendingCapUsd) {
+        draftCapText = String.format(java.util.Locale.US, "%.2f", openAiSpendingCapUsd)
+    }
+
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -588,7 +626,7 @@ fun ProjectAndPrivacySheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        text = "• Cloud Translation: Only subtitle dialogue text lines are sent via Firebase AI Logic (Gemini) for context-aware translation and conversational turn hints.",
+                        text = stringResource(R.string.privacy_cloud_translation_bullet),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -597,6 +635,184 @@ fun ProjectAndPrivacySheet(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+
+            // Opt-In OpenAI Subtitle Fallback Backend (URL + USD Cap only; secrets stay server-side)
+            Surface(
+                color = CinemaElevated,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (openAiCapReached) LensAmber else MaterialTheme.colorScheme.outlineVariant,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Filled.CloudQueue, contentDescription = null, tint = LensSky, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = stringResource(R.string.openai_fallback_section_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = LensSky,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = stringResource(R.string.openai_fallback_toggle_label),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Text(
+                                text = stringResource(R.string.openai_fallback_toggle_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = openAiFallbackEnabled,
+                            onCheckedChange = { wantEnable ->
+                                if (wantEnable) {
+                                    onUpdateOpenAiBackendUrl(draftBackendUrl)
+                                    onRequestEnableOpenAiFallback()
+                                } else {
+                                    onDisableOpenAiFallback()
+                                }
+                            },
+                            modifier = Modifier.testTag("openai_fallback_toggle"),
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = draftBackendUrl,
+                        onValueChange = { next ->
+                            draftBackendUrl = next
+                            onUpdateOpenAiBackendUrl(next)
+                        },
+                        label = { Text(stringResource(R.string.openai_fallback_backend_url_label)) },
+                        placeholder = { Text(stringResource(R.string.openai_fallback_backend_url_placeholder)) },
+                        supportingText = {
+                            Text(
+                                text = stringResource(R.string.openai_fallback_backend_url_helper),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("openai_backend_url_input"),
+                    )
+
+                    Text(
+                        text = stringResource(R.string.openai_fallback_cap_label),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val presets = listOf(0.50f, 2.00f, 5.00f, 10.00f)
+                        presets.forEach { preset ->
+                            val isSelected = kotlin.math.abs(openAiSpendingCapUsd - preset) < 0.01f
+                            val label = String.format(java.util.Locale.US, "$%.2f", preset)
+                            val tag = String.format(java.util.Locale.US, "openai_cap_chip_%.2f", preset)
+                                .replace('.', '_')
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = {
+                                    draftCapText = String.format(java.util.Locale.US, "%.2f", preset)
+                                    onUpdateOpenAiSpendingCapUsd(preset)
+                                },
+                                label = { Text(label) },
+                                modifier = Modifier.testTag(tag),
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = draftCapText,
+                            onValueChange = { draftCapText = it },
+                            label = { Text("Custom Cap ($)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("openai_custom_cap_input"),
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val parsed = draftCapText.trim().toFloatOrNull()
+                                if (parsed != null) {
+                                    onUpdateOpenAiSpendingCapUsd(parsed)
+                                }
+                            },
+                            modifier = Modifier.testTag("openai_cap_apply_button"),
+                        ) {
+                            Text(stringResource(R.string.openai_fallback_cap_apply))
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            val spentLabel = String.format(
+                                java.util.Locale.US,
+                                "Server spend: $%.4f / $%.2f USD",
+                                openAiSpentUsd,
+                                openAiSpendingCapUsd,
+                            )
+                            Text(
+                                text = spentLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (openAiCapReached) LensAmber else MaterialTheme.colorScheme.onSurface,
+                            )
+                            val detail = openAiFallbackStatusMessage.ifBlank {
+                                when {
+                                    openAiCapReached -> "Spending cap reached — paid fallback paused."
+                                    openAiBackendConfigured && openAiFallbackEnabled -> "Server secret verified and ready on quota exhaustion."
+                                    openAiBackendUrl.isBlank() -> "Backend not configured."
+                                    else -> "Tap Check Backend Status to verify server health."
+                                }
+                            }
+                            Text(
+                                text = detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (openAiCapReached) LensAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.testTag("openai_fallback_status_text"),
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onUpdateOpenAiBackendUrl(draftBackendUrl)
+                                onRefreshOpenAiStatus()
+                            },
+                            modifier = Modifier.testTag("openai_check_status_button"),
+                        ) {
+                            Text(stringResource(R.string.openai_fallback_check_status), fontSize = 12.sp)
+                        }
+                    }
                 }
             }
 

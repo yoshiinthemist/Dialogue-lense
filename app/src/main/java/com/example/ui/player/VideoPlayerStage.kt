@@ -182,6 +182,7 @@ fun VideoPlayerStage(
     onYouTubeCaptionTrackStatus: (Int, String, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _, _ -> },
     onYouTubeEmbedFallback: (Int) -> Unit = {},
     onYouTubeTimedTextCaptured: (String, String, String?, String?) -> Unit = { _, _, _, _ -> },
+    onYouTubeAdStateChanged: (Boolean) -> Unit = {},
     onWebStreamPlaybackState: (Long, Long, Boolean) -> Unit = { _, _, _ -> },
     onWebStreamCapturedCaptions: (String) -> Unit = {},
     onWebStreamPageMetadata: (String, String, String) -> Unit = { _, _, _ -> },
@@ -190,6 +191,7 @@ fun VideoPlayerStage(
     scoutWebNavCommand: WebNavCommand? = null,
     onScoutWebNavChanged: (WebNavigationState) -> Unit = {},
     scoutSessionHolder: WebStreamSessionHolder? = null,
+    youtubeSessionHolder: YouTubeSessionHolder? = null,
     showScoutBrowserModal: Boolean = false,
     onScoutYouTubePlaybackState: (Long, Long, Boolean) -> Unit = { _, _, _ -> },
     onScoutWebStreamPlaybackState: (Long, Long, Boolean) -> Unit = { _, _, _ -> },
@@ -321,7 +323,7 @@ fun VideoPlayerStage(
                         }
                     }
                 }
-                delay(135L)
+                delay(if (isWebViewStage) 260L else 135L)
             }
         }
 
@@ -422,6 +424,7 @@ fun VideoPlayerStage(
                         videoId = project.videoSource.youtubeVideoId.orEmpty(),
                         isMuted = isMuted,
                         playbackSpeed = playbackSpeed,
+                        isPlaying = isPlaying,
                         playRequest = streamPlayRequest,
                         seekRequest = youtubeSeekRequest,
                         onPlaybackState = onYouTubePlaybackState,
@@ -432,6 +435,8 @@ fun VideoPlayerStage(
                         onCaptionTrackStatus = onYouTubeCaptionTrackStatus,
                         onEmbedFallback = onYouTubeEmbedFallback,
                         onCapturedTimedTextBody = onYouTubeTimedTextCaptured,
+                        onAdStateChanged = onYouTubeAdStateChanged,
+                        sessionHolder = youtubeSessionHolder,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }

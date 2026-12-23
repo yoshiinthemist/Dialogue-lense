@@ -184,6 +184,9 @@ class ScoutHeartbeatService(
             val err = lastResult.exceptionOrNull()
             if (err is CancellationException && err !is TimeoutCancellationException) throw err
             if (err is ScoutExecutionGatedException) return lastResult
+            if (TranslationAiService.isOutputLimitTruncatedError(err)) {
+                return lastResult
+            }
             if (TranslationAiService.isQuotaOrCreditExhaustedError(err)) {
                 recordFailure(err, retryAttempt = attempt, maxRetries = maxRetries, nextDelayMs = 0L)
                 return lastResult

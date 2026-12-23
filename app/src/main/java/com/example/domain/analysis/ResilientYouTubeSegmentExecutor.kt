@@ -421,7 +421,7 @@ class ResilientYouTubeSegmentExecutor(
                 FailedSliceDetail(
                     startSec = sliceStart,
                     endSec = sliceEnd,
-                    outcome = pendingFailureOutcome ?: TranscriptionOutcome.UNRESOLVED_FAILURE,
+                    outcome = pendingFailureOutcome,
                     attempts = attemptsUsed,
                     reason = pendingFailureReason,
                 )

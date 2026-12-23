@@ -3,8 +3,13 @@ package com.example.ui.state
 import android.net.Uri
 import com.example.data.ai.AiTranslatedLine
 import com.example.data.ai.OnDeviceTranslatorService
+import com.example.data.ai.OpenAiFallbackBackendClient
 import com.example.data.ai.ScoutHeartbeatService
+import com.example.data.ai.SubtitleBatchExecutionOutcome
+import com.example.data.ai.SubtitleFallbackOrchestrator
+import com.example.data.ai.SubtitleFallbackPolicy
 import com.example.data.ai.TranslationAiService
+import com.example.data.ai.TranslationProvider
 import com.example.data.ai.awaitWarmAppCheckToken
 import com.example.data.model.BalloonStyleSettings
 import com.example.data.model.CachedVideoTranscript
@@ -85,8 +90,11 @@ class SubtitlePreGenerator(
     private val translationAiService: TranslationAiService,
     private val scoutHeartbeatService: ScoutHeartbeatService,
     private val onDeviceTranslator: OnDeviceTranslatorService,
+    private val openAiFallbackClient: OpenAiFallbackBackendClient = OpenAiFallbackBackendClient(),
+    private val fallbackPolicyProvider: () -> SubtitleFallbackPolicy = { SubtitleFallbackPolicy() },
 ) {
     private val segmentExecutor = ResilientYouTubeSegmentExecutor(scoutHeartbeatService)
+    private val fallbackOrchestrator = SubtitleFallbackOrchestrator(openAiFallbackClient)
 
     suspend fun prepareFromTextOrCues(
         title: String,
@@ -436,7 +444,7 @@ class SubtitlePreGenerator(
             while (true) {
                 if (!canContinueCloud()) break
                 if (fastMetaDeferred.isCompleted) {
-                    val resolvedMeta = runCatching { fastMetaDeferred.getCompleted() }.getOrNull()
+                    val resolvedMeta = runCatching { fastMetaDeferred.await() }.getOrNull()
                     if (resolvedMeta != null) {
                         val metaDur = maxOf(workingProj.videoSource.durationMs, resolvedMeta.durationMs ?: 0L)
                         if (metaDur != workingProj.videoSource.durationMs ||
@@ -1063,14 +1071,12 @@ class SubtitlePreGenerator(
                 windowStartMs = rangeStartMs,
                 windowEndMs = rangeEndMs,
             ) ?: run {
-                if (sequentialFallbackChunks == null) {
-                    sequentialFallbackChunks = audioAnalyzer.extractChunkedWavForAsr(
-                        uri = videoUri,
-                        chunkWindowMs = chunkStepMs,
-                        maxTotalMs = durationMs,
-                    )
-                }
-                sequentialFallbackChunks?.firstOrNull { c ->
+                val chunks = sequentialFallbackChunks ?: audioAnalyzer.extractChunkedWavForAsr(
+                    uri = videoUri,
+                    chunkWindowMs = chunkStepMs,
+                    maxTotalMs = durationMs,
+                ).also { sequentialFallbackChunks = it }
+                chunks.firstOrNull { c ->
                     c.startMs < rangeEndMs && c.endMs > rangeStartMs
                 }
             }
@@ -1339,45 +1345,72 @@ class SubtitlePreGenerator(
             }
         }
 
-        val preferCloudBestModel = quotaSaverMode == QuotaSaverMode.PRO_ACCURACY && !quotaCircuitBreakerTripped && canContinueCloud()
-        if (uncached.isNotEmpty() && preferCloudBestModel) {
-            onStatus("Translating ${uncached.size} lines into $tgt with Gemini 3.8 Flash...")
-            var batchRes = translationAiService.translateBatch(
+        val policy = fallbackPolicyProvider()
+        val canUseCloud = quotaSaverMode != QuotaSaverMode.ZERO_CLOUD &&
+            (!quotaCircuitBreakerTripped || (policy.openAiFallbackEnabled && openAiFallbackClient.isFallbackTargetAvailable(policy.backendUrl))) &&
+            canContinueCloud()
+        if (uncached.isNotEmpty() && canUseCloud) {
+            val startLite = quotaSaverMode != QuotaSaverMode.PRO_ACCURACY || quotaCircuitBreakerTripped
+            onStatus(
+                if (quotaCircuitBreakerTripped && policy.openAiFallbackEnabled) {
+                    "Using OpenAI fallback."
+                } else {
+                    "Translating ${uncached.size} lines into $tgt..."
+                }
+            )
+            val outcome = fallbackOrchestrator.translateSubtitleBatches(
                 events = uncached.take(45),
                 sourceLanguage = src,
                 targetLanguage = tgt,
-                speakers = project.speakers,
                 glossary = project.glossary,
-                preferLiteModel = false,
+                policy = policy,
+                initialBatchSize = 12,
+                startPreferLite = startLite,
+                canContinue = canContinueCloud,
+                onProviderUpdate = { provider, msg ->
+                    if (!msg.isNullOrBlank()) onStatus(msg)
+                    else if (provider == TranslationProvider.OPENAI_FALLBACK) onStatus("Using OpenAI fallback.")
+                },
+                onGeminiQuotaExhausted = onQuotaTripped,
+                geminiTranslateBatch = { chunk, prior, useLite ->
+                    if (quotaCircuitBreakerTripped) {
+                        Result.failure(IllegalStateException("429 RESOURCE_EXHAUSTED Gemini quota exhausted"))
+                    } else {
+                        translationAiService.translateBatch(
+                            events = chunk,
+                            sourceLanguage = src,
+                            targetLanguage = tgt,
+                            speakers = project.speakers,
+                            glossary = project.glossary,
+                            priorContextLines = prior,
+                            preferLiteModel = useLite,
+                        )
+                    }
+                },
+                onBatchTranslated = { chunk, lines, _ ->
+                    lines.forEach { line ->
+                        val srcText = chunk.firstOrNull { it.id == line.id }?.sourceText.orEmpty()
+                        if (srcText.isNotBlank() && line.naturalTranslation.isNotBlank()) {
+                            cacheMap[ProjectStore.buildLineTranslationCacheKey(srcText, src, tgt)] =
+                                line.naturalTranslation
+                            cachedUpdates[line.id] = line.naturalTranslation
+                        }
+                    }
+                    if (cachedUpdates.isNotEmpty()) {
+                        projectStore.saveTranslationCache(cacheMap)
+                    }
+                },
             )
-            if (batchRes.isFailure && TranslationAiService.isQuotaOrCreditExhaustedError(batchRes.exceptionOrNull()) && canContinueCloud()) {
-                onStatus("Gemini 3.8 Flash credits depleted — switching to Flash-Lite...")
-                batchRes = translationAiService.translateBatch(
-                    events = uncached.take(45),
-                    sourceLanguage = src,
-                    targetLanguage = tgt,
-                    speakers = project.speakers,
-                    glossary = project.glossary,
-                    preferLiteModel = true,
-                )
-            }
-            if (batchRes.isFailure && TranslationAiService.isQuotaOrCreditExhaustedError(batchRes.exceptionOrNull())) {
-                onQuotaTripped()
-            }
-            batchRes.getOrNull().orEmpty().forEach { line ->
-                val srcText = uncached.firstOrNull { it.id == line.id }?.sourceText.orEmpty()
-                if (srcText.isNotBlank() && line.naturalTranslation.isNotBlank()) {
-                    cacheMap[ProjectStore.buildLineTranslationCacheKey(srcText, src, tgt)] = line.naturalTranslation
-                    cachedUpdates[line.id] = line.naturalTranslation
-                }
-            }
-            if (cachedUpdates.isNotEmpty()) {
-                projectStore.saveTranslationCache(cacheMap)
+            if (outcome is SubtitleBatchExecutionOutcome.Paused) {
+                onStatus(outcome.message)
             }
         }
 
         val stillUncached = uncached.filter { it.id !in cachedUpdates }
-        if (stillUncached.isNotEmpty() && onDeviceTranslator.canTranslateOffline(src, tgt)) {
+        if (stillUncached.isNotEmpty() &&
+            (!policy.openAiFallbackEnabled || quotaSaverMode == QuotaSaverMode.ZERO_CLOUD) &&
+            onDeviceTranslator.canTranslateOffline(src, tgt)
+        ) {
             onStatus("Translating ${stillUncached.size} lines offline into $tgt via ML Kit ($0)...")
             val offlineMap = onDeviceTranslator.translateEventsOffline(stillUncached, src, tgt).getOrNull().orEmpty()
             offlineMap.forEach { (id, tr) ->
@@ -1388,34 +1421,6 @@ class SubtitlePreGenerator(
                 }
             }
             projectStore.saveTranslationCache(cacheMap)
-        } else if (stillUncached.isNotEmpty() &&
-            quotaSaverMode != QuotaSaverMode.ZERO_CLOUD &&
-            !quotaCircuitBreakerTripped &&
-            !preferCloudBestModel &&
-            canContinueCloud()
-        ) {
-            onStatus("Translating ${stillUncached.size} lines into $tgt...")
-            val batchRes = translationAiService.translateBatch(
-                events = stillUncached.take(45),
-                sourceLanguage = src,
-                targetLanguage = tgt,
-                speakers = project.speakers,
-                glossary = project.glossary,
-                preferLiteModel = true,
-            )
-            if (batchRes.isFailure && TranslationAiService.isQuotaOrCreditExhaustedError(batchRes.exceptionOrNull())) {
-                onQuotaTripped()
-            }
-            batchRes.getOrNull().orEmpty().forEach { line ->
-                val srcText = stillUncached.firstOrNull { it.id == line.id }?.sourceText.orEmpty()
-                if (srcText.isNotBlank() && line.naturalTranslation.isNotBlank()) {
-                    cacheMap[ProjectStore.buildLineTranslationCacheKey(srcText, src, tgt)] = line.naturalTranslation
-                    cachedUpdates[line.id] = line.naturalTranslation
-                }
-            }
-            if (cachedUpdates.isNotEmpty()) {
-                projectStore.saveTranslationCache(cacheMap)
-            }
         }
 
         if (cachedUpdates.isEmpty()) return project

@@ -67,12 +67,12 @@ object HealBeaconEngine {
                 val shotSpan = if (activeShot != null) activeShot.endMs - activeShot.startMs else 0L
                 val isUsefulShot = activeShot != null && shotSpan in 6_000L..90_000L
                 val rawStart = if (isUsefulShot) {
-                    (activeShot!!.startMs - 2_000L).coerceAtLeast(0L)
+                    (activeShot.startMs - 2_000L).coerceAtLeast(0L)
                 } else {
                     (clampedTs - 22_000L).coerceAtLeast(0L)
                 }
                 val rawEnd = if (isUsefulShot) {
-                    (activeShot!!.endMs + 2_000L).coerceAtMost(durationMs)
+                    (activeShot.endMs + 2_000L).coerceAtMost(durationMs)
                 } else {
                     (clampedTs + 22_000L).coerceAtMost(durationMs)
                 }

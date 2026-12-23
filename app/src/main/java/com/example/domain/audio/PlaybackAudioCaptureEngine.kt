@@ -1,0 +1,567 @@
+package com.example.domain.audio
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.media.projection.MediaProjection
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
+import androidx.annotation.RequiresApi
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
+
+object PlaybackAudioCaptureCoordinator {
+    private const val MAX_CACHED_WAV_SLICES = 4
+    private const val MAX_CACHED_WAV_BYTES = 4 * 1024 * 1024
+    private const val MAX_ARTIFACT_HISTORY = 12
+    private const val SUSTAINED_SILENCE_WARNING_MS = 2_500L
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val assembler = CaptureSliceAssembler()
+
+    private val _state = MutableStateFlow(PlaybackCaptureState())
+    val state: StateFlow<PlaybackCaptureState> = _state.asStateFlow()
+
+    private val _emittedSlices = MutableSharedFlow<CapturedAudioSlice>(extraBufferCapacity = 8)
+    val emittedSlices: SharedFlow<CapturedAudioSlice> = _emittedSlices.asSharedFlow()
+
+    private val wavCacheLock = Any()
+    private val wavCache = LinkedHashMap<String, CapturedAudioSlice>(MAX_CACHED_WAV_SLICES, 0.75f, false)
+
+    @Volatile
+    private var latestClock = PlaybackClockObservation(
+        videoId = "",
+        mediaPositionMs = 0L,
+        isPlaying = false,
+        isMuted = false,
+        isAdPlaying = false,
+    )
+
+    private var captureJob: Job? = null
+    private var activeProjection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
+    private var activeStopServiceCallback: (() -> Unit)? = null
+    private val stopRequested = AtomicBoolean(false)
+
+    fun updatePlaybackClock(observation: PlaybackClockObservation) {
+        latestClock = observation
+        val currentStatus = _state.value.status
+        if (currentStatus == PlaybackCaptureStatus.LISTENING ||
+            currentStatus == PlaybackCaptureStatus.PAUSED_OR_AD ||
+            currentStatus == PlaybackCaptureStatus.SILENT_WARNING
+        ) {
+            val nextStatus = when {
+                observation.isAdPlaying || !observation.isPlaying -> PlaybackCaptureStatus.PAUSED_OR_AD
+                observation.isMuted -> PlaybackCaptureStatus.SILENT_WARNING
+                else -> currentStatus
+            }
+            val nextMessage = when {
+                observation.isAdPlaying -> "Paused capture during YouTube ad break"
+                observation.isMuted -> "Player is muted — unmute video to capture dialogue"
+                !observation.isPlaying -> "Playback paused — waiting for active playback"
+                nextStatus == PlaybackCaptureStatus.LISTENING ->
+                    "Listening (${assembler.bufferedDurationMs / 1000}s / ${_state.value.sliceDurationSec}s)"
+                else -> _state.value.statusMessage
+            }
+            _state.update {
+                it.copy(
+                    status = nextStatus,
+                    activeVideoId = observation.videoId.ifBlank { it.activeVideoId },
+                    currentBufferFillMs = assembler.bufferedDurationMs,
+                    statusMessage = nextMessage,
+                )
+            }
+        } else if (observation.videoId.isNotBlank()) {
+            _state.update { it.copy(activeVideoId = observation.videoId) }
+        }
+    }
+
+    fun setUidFilterMode(mode: CaptureUidFilterMode) {
+        assembler.uidFilterMode = mode
+        _state.update { it.copy(uidFilterMode = mode) }
+    }
+
+    fun setSliceDurationSec(seconds: Int) {
+        val clamped = seconds.coerceIn(8, 35)
+        assembler.updateSliceDurationSec(clamped)
+        _state.update { it.copy(sliceDurationSec = clamped) }
+    }
+
+    fun markAwaitingConsent() {
+        _state.update {
+            it.copy(
+                status = PlaybackCaptureStatus.AWAITING_CONSENT,
+                statusMessage = "Waiting for audio capture permission and MediaProjection consent",
+            )
+        }
+    }
+
+    fun markPermissionDenied(reason: String) {
+        _state.update {
+            it.copy(
+                status = PlaybackCaptureStatus.PERMISSION_DENIED,
+                statusMessage = reason,
+            )
+        }
+    }
+
+    fun markUnsupportedOs() {
+        _state.update {
+            it.copy(
+                status = PlaybackCaptureStatus.UNSUPPORTED_OS,
+                statusMessage = "AudioPlaybackCapture requires Android 10 (API 29) or newer",
+            )
+        }
+    }
+
+    fun markError(reason: String) {
+        _state.update {
+            it.copy(
+                status = PlaybackCaptureStatus.ERROR,
+                statusMessage = reason,
+            )
+        }
+    }
+
+    fun resetToIdle(message: String = "Audio capture idle") {
+        stopCaptureInternal(targetStatus = PlaybackCaptureStatus.IDLE, reason = message)
+    }
+
+    fun requestStop(context: Context) {
+        stopCaptureInternal(
+            targetStatus = PlaybackCaptureStatus.IDLE,
+            reason = "Audio capture stopped",
+        )
+        runCatching {
+            val stopIntent = Intent(context, MediaProjectionCaptureService::class.java).apply {
+                action = MediaProjectionCaptureService.ACTION_STOP_CAPTURE
+            }
+            context.startService(stopIntent)
+        }
+    }
+
+    fun updateArtifactInferenceResult(
+        artifactId: String,
+        aiInferenceMs: Long,
+        releaseGateMs: Long,
+        providerLabel: String,
+        modelLabel: String,
+        rawJapaneseLines: List<String>,
+        englishCueLines: List<String>,
+        errorNote: String? = null,
+    ) {
+        _state.update { current ->
+            val updatedHistory = current.recentArtifacts.map { item ->
+                if (item.artifactId != artifactId) {
+                    item
+                } else {
+                    item.copy(
+                        stageMetrics = item.stageMetrics.copy(
+                            aiInferenceMs = aiInferenceMs,
+                            releaseGateMs = releaseGateMs,
+                            providerLabel = providerLabel,
+                            modelLabel = modelLabel,
+                        ),
+                        rawJapaneseLines = rawJapaneseLines.take(8),
+                        englishCueLines = englishCueLines.take(8),
+                        errorNote = errorNote ?: item.errorNote,
+                    )
+                }
+            }
+            val updatedLatest = if (current.latestArtifact?.artifactId == artifactId) {
+                updatedHistory.firstOrNull { it.artifactId == artifactId } ?: current.latestArtifact
+            } else {
+                current.latestArtifact
+            }
+            current.copy(
+                latestArtifact = updatedLatest,
+                recentArtifacts = updatedHistory,
+            )
+        }
+        synchronized(wavCacheLock) {
+            val existing = wavCache[artifactId] ?: return
+            val updatedArtifact = existing.artifact.copy(
+                stageMetrics = existing.artifact.stageMetrics.copy(
+                    aiInferenceMs = aiInferenceMs,
+                    releaseGateMs = releaseGateMs,
+                    providerLabel = providerLabel,
+                    modelLabel = modelLabel,
+                ),
+                rawJapaneseLines = rawJapaneseLines.take(8),
+                englishCueLines = englishCueLines.take(8),
+                errorNote = errorNote ?: existing.artifact.errorNote,
+            )
+            wavCache[artifactId] = existing.copy(artifact = updatedArtifact)
+        }
+    }
+
+    fun getCachedWavSlice(artifactId: String? = null): CapturedAudioSlice? {
+        synchronized(wavCacheLock) {
+            if (artifactId != null) {
+                wavCache[artifactId]?.let { return it }
+            }
+            return wavCache.values.lastOrNull()
+        }
+    }
+
+    fun buildProofReportJson(): String {
+        val snapshot = _state.value
+        val root = JSONObject().apply {
+            put("status", snapshot.status.name)
+            put("uidFilterMode", snapshot.uidFilterMode.name)
+            put("sliceDurationSec", snapshot.sliceDurationSec)
+            put("activeVideoId", snapshot.activeVideoId)
+            put("verifiedSliceCount", snapshot.verifiedSliceCount)
+            put("discardedSilentCount", snapshot.discardedSilentCount)
+            put("discardedDiscontinuityCount", snapshot.discardedDiscontinuityCount)
+            put("liveRmsLevel", snapshot.liveRmsLevel.toDouble())
+            put("livePeakLevel", snapshot.livePeakLevel.toDouble())
+            put("hasAheadOfPlaybackAccess", false)
+            put("artifacts", JSONArray().apply {
+                snapshot.recentArtifacts.forEach { artifact ->
+                    put(JSONObject().apply {
+                        put("artifactId", artifact.artifactId)
+                        put("videoId", artifact.videoId)
+                        put("mediaStartMs", artifact.mediaStartMs)
+                        put("mediaEndMs", artifact.mediaEndMs)
+                        put("durationMs", artifact.durationMs)
+                        put("sampleRateHz", artifact.sampleRateHz)
+                        put("pcmByteCount", artifact.pcmByteCount)
+                        put("wavByteCount", artifact.wavByteCount)
+                        put("sha256Prefix", artifact.sha256Prefix)
+                        put("rmsAmplitude", artifact.rmsAmplitude.toDouble())
+                        put("peakAmplitude", artifact.peakAmplitude.toDouble())
+                        put("isSilentDiscarded", artifact.isSilentDiscarded)
+                        put("uidFilterMode", artifact.uidFilterMode.name)
+                        put("captureSpanMs", artifact.stageMetrics.captureSpanMs)
+                        put("encodeMs", artifact.stageMetrics.encodeMs)
+                        put("aiInferenceMs", artifact.stageMetrics.aiInferenceMs)
+                        put("releaseGateMs", artifact.stageMetrics.releaseGateMs)
+                        put("providerLabel", artifact.stageMetrics.providerLabel)
+                        put("modelLabel", artifact.stageMetrics.modelLabel)
+                        put("rawJapaneseLines", JSONArray(artifact.rawJapaneseLines))
+                        put("englishCueLines", JSONArray(artifact.englishCueLines))
+                        if (!artifact.errorNote.isNullOrBlank()) {
+                            put("errorNote", artifact.errorNote)
+                        }
+                    })
+                }
+            })
+        }
+        return root.toString(2)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    @SuppressLint("MissingPermission")
+    fun startWithProjection(
+        context: Context,
+        projection: MediaProjection,
+        onCaptureEnded: () -> Unit,
+    ) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            markPermissionDenied("RECORD_AUDIO permission is required for AudioPlaybackCapture")
+            runCatching { projection.stop() }
+            onCaptureEnded()
+            return
+        }
+
+        stopCaptureInternal(targetStatus = PlaybackCaptureStatus.STARTING, reason = "Starting audio playback capture...")
+        stopRequested.set(false)
+        activeProjection = projection
+        activeStopServiceCallback = onCaptureEnded
+
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                stopCaptureInternal(
+                    targetStatus = PlaybackCaptureStatus.REVOKED,
+                    reason = "MediaProjection capture stopped by system",
+                )
+            }
+        }
+        projectionCallback = callback
+        projection.registerCallback(callback, Handler(Looper.getMainLooper()))
+
+        val currentUidMode = _state.value.uidFilterMode
+        assembler.uidFilterMode = currentUidMode
+        assembler.updateSliceDurationSec(_state.value.sliceDurationSec)
+        assembler.reset()
+
+        val configBuilder = AudioPlaybackCaptureConfiguration.Builder(projection)
+            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+        if (currentUidMode == CaptureUidFilterMode.SAME_APP_UID) {
+            configBuilder.addMatchingUid(Process.myUid())
+        }
+        val captureConfig = configBuilder.build()
+
+        val sampleRate = CaptureSliceAssembler.DEFAULT_SAMPLE_RATE_HZ
+        val audioFormat = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(sampleRate)
+            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            .build()
+
+        val minBuffer = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        ).coerceAtLeast(4096)
+        val recordBufferBytes = (minBuffer * 4).coerceAtLeast(16_384)
+
+        val audioRecord = try {
+            AudioRecord.Builder()
+                .setAudioFormat(audioFormat)
+                .setBufferSizeInBytes(recordBufferBytes)
+                .setAudioPlaybackCaptureConfig(captureConfig)
+                .build()
+        } catch (t: Throwable) {
+            markError("AudioRecord initialization failed: ${t.message ?: t.javaClass.simpleName}")
+            stopCaptureInternal(
+                targetStatus = PlaybackCaptureStatus.ERROR,
+                reason = "AudioRecord initialization failed: ${t.message ?: "unsupported configuration"}",
+            )
+            return
+        }
+
+        if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+            runCatching { audioRecord.release() }
+            stopCaptureInternal(
+                targetStatus = PlaybackCaptureStatus.ERROR,
+                reason = "AudioRecord entered uninitialized state",
+            )
+            return
+        }
+
+        _state.update {
+            it.copy(
+                status = PlaybackCaptureStatus.LISTENING,
+                currentBufferFillMs = 0L,
+                statusMessage = "Listening to in-app playback audio (1x live capture)",
+            )
+        }
+
+        captureJob = scope.launch {
+            runReadLoop(audioRecord)
+        }
+    }
+
+    private fun runReadLoop(audioRecord: AudioRecord) {
+        val readChunk = ByteArray(2048) // ~64ms at 16kHz 16-bit mono
+        var lowSignalStartWallMs: Long? = null
+        var lastUiPublishWallMs = 0L
+
+        try {
+            audioRecord.startRecording()
+            while (scope.isActive && !stopRequested.get()) {
+                val readBytes = audioRecord.read(readChunk, 0, readChunk.size, AudioRecord.READ_BLOCKING)
+                if (readBytes < 0) {
+                    if (readBytes == AudioRecord.ERROR_INVALID_OPERATION ||
+                        readBytes == AudioRecord.ERROR_DEAD_OBJECT
+                    ) {
+                        _state.update {
+                            it.copy(
+                                status = PlaybackCaptureStatus.ERROR,
+                                statusMessage = "AudioRecord stream disconnected (code $readBytes)",
+                            )
+                        }
+                        break
+                    }
+                    continue
+                }
+                if (readBytes == 0) continue
+
+                val nowWallMs = System.currentTimeMillis()
+                val clock = latestClock
+                val (rms, peak) = CaptureSliceAssembler.computePcmRmsAndPeak(readChunk, readBytes)
+
+                val isPlayingAudioExpected = clock.isPlaying && !clock.isAdPlaying && !clock.isMuted && clock.videoId.isNotBlank()
+                if (isPlayingAudioExpected &&
+                    rms < CaptureSliceAssembler.DEFAULT_SILENCE_RMS_THRESHOLD &&
+                    peak < CaptureSliceAssembler.DEFAULT_SILENCE_PEAK_THRESHOLD
+                ) {
+                    if (lowSignalStartWallMs == null) lowSignalStartWallMs = nowWallMs
+                } else {
+                    lowSignalStartWallMs = null
+                }
+
+                val event = assembler.ingestPcmFrame(
+                    pcmBytes = readChunk,
+                    byteCount = readBytes,
+                    clock = clock,
+                    nowWallMs = nowWallMs,
+                )
+                handleSliceEvent(event)
+
+                val sustainedSilence = lowSignalStartWallMs != null &&
+                    (nowWallMs - lowSignalStartWallMs) >= SUSTAINED_SILENCE_WARNING_MS
+                if (nowWallMs - lastUiPublishWallMs >= 160L || event != null) {
+                    lastUiPublishWallMs = nowWallMs
+                    val nextStatus = when {
+                        clock.isAdPlaying || !clock.isPlaying -> PlaybackCaptureStatus.PAUSED_OR_AD
+                        clock.isMuted || sustainedSilence -> PlaybackCaptureStatus.SILENT_WARNING
+                        else -> PlaybackCaptureStatus.LISTENING
+                    }
+                    val fillSec = (assembler.bufferedDurationMs / 1000L).toInt()
+                    val targetSec = _state.value.sliceDurationSec
+                    val statusMsg = when {
+                        clock.isAdPlaying -> "Paused capture during ad break"
+                        !clock.isPlaying -> "Playback paused — waiting for audio"
+                        clock.isMuted -> "Player muted — unmute YouTube to capture voice"
+                        sustainedSilence ->
+                            "Zero/silent PCM detected — unmute video or switch UID Filter to All Media"
+                        else -> "Listening (${fillSec}s / ${targetSec}s) · live 1x audio"
+                    }
+                    _state.update {
+                        it.copy(
+                            status = nextStatus,
+                            activeVideoId = clock.videoId.ifBlank { it.activeVideoId },
+                            currentBufferFillMs = assembler.bufferedDurationMs,
+                            liveRmsLevel = rms,
+                            livePeakLevel = peak,
+                            statusMessage = statusMsg,
+                        )
+                    }
+                }
+            }
+
+            // Flush any valid buffered tail >= 4s when stopping cleanly
+            if (!stopRequested.get()) {
+                handleSliceEvent(assembler.flushTailIfReady())
+            } else {
+                handleSliceEvent(assembler.flushTailIfReady())
+            }
+        } catch (_: CancellationException) {
+            // Normal cancellation during stop
+        } catch (t: Throwable) {
+            _state.update {
+                it.copy(
+                    status = PlaybackCaptureStatus.ERROR,
+                    statusMessage = "Audio capture failed: ${t.message ?: t.javaClass.simpleName}",
+                )
+            }
+        } finally {
+            runCatching {
+                if (audioRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    audioRecord.stop()
+                }
+            }
+            runCatching { audioRecord.release() }
+        }
+    }
+
+    private fun handleSliceEvent(event: SliceAssemblyEvent?) {
+        when (event) {
+            is SliceAssemblyEvent.Emitted -> {
+                cacheWavSlice(event.slice)
+                _state.update { current ->
+                    val nextHistory = (listOf(event.slice.artifact) + current.recentArtifacts)
+                        .take(MAX_ARTIFACT_HISTORY)
+                    current.copy(
+                        verifiedSliceCount = current.verifiedSliceCount + 1,
+                        latestArtifact = event.slice.artifact,
+                        recentArtifacts = nextHistory,
+                        currentBufferFillMs = assembler.bufferedDurationMs,
+                    )
+                }
+                _emittedSlices.tryEmit(event.slice)
+            }
+            is SliceAssemblyEvent.SilentDiscarded -> {
+                _state.update { current ->
+                    val nextHistory = (listOf(event.artifact) + current.recentArtifacts)
+                        .take(MAX_ARTIFACT_HISTORY)
+                    current.copy(
+                        discardedSilentCount = current.discardedSilentCount + 1,
+                        recentArtifacts = nextHistory,
+                        currentBufferFillMs = assembler.bufferedDurationMs,
+                        status = PlaybackCaptureStatus.SILENT_WARNING,
+                        statusMessage = "Silent slice discarded (${event.artifact.durationMs / 1000}s); unmute or check UID filter",
+                    )
+                }
+            }
+            is SliceAssemblyEvent.DiscontinuityDiscarded -> {
+                _state.update { current ->
+                    current.copy(
+                        discardedDiscontinuityCount = current.discardedDiscontinuityCount + 1,
+                        currentBufferFillMs = assembler.bufferedDurationMs,
+                    )
+                }
+            }
+            null -> Unit
+        }
+    }
+
+    private fun cacheWavSlice(slice: CapturedAudioSlice) {
+        synchronized(wavCacheLock) {
+            wavCache[slice.artifact.artifactId] = slice
+            while (wavCache.size > MAX_CACHED_WAV_SLICES ||
+                wavCache.values.sumOf { it.wavBytes.size } > MAX_CACHED_WAV_BYTES
+            ) {
+                val oldestKey = wavCache.keys.firstOrNull() ?: break
+                if (wavCache.size <= 1) break
+                wavCache.remove(oldestKey)
+            }
+        }
+    }
+
+    internal fun stopCaptureInternal(
+        targetStatus: PlaybackCaptureStatus = PlaybackCaptureStatus.IDLE,
+        reason: String = "Audio capture stopped",
+    ) {
+        stopRequested.set(true)
+        val job = captureJob
+        captureJob = null
+        job?.cancel()
+
+        val proj = activeProjection
+        val cb = projectionCallback
+        activeProjection = null
+        projectionCallback = null
+        if (proj != null) {
+            if (cb != null) {
+                runCatching { proj.unregisterCallback(cb) }
+            }
+            runCatching { proj.stop() }
+        }
+
+        val endService = activeStopServiceCallback
+        activeStopServiceCallback = null
+        endService?.invoke()
+
+        assembler.reset()
+        _state.update {
+            it.copy(
+                status = targetStatus,
+                currentBufferFillMs = 0L,
+                liveRmsLevel = 0f,
+                livePeakLevel = 0f,
+                statusMessage = reason,
+            )
+        }
+    }
+}

@@ -2687,7 +2687,8 @@ class DialogueLensEngineTest {
         val b1 = engine.computeLayout(project, 1_500L, liveFaces = liveFrame1).first()
         assertFalse(b1.isOffScreenEdge)
         assertNotNull(b1.tailTarget)
-        assertTrue(kotlin.math.abs(b1.tailTarget!!.x - 0.28f) < 0.03f)
+        val b1Tail = requireNotNull(b1.tailTarget)
+        assertTrue(kotlin.math.abs(b1Tail.x - 0.28f) < 0.03f)
 
         // Frame 2: subtle +0.008 head movement must update tail target directly (no 0.025 deadzone freeze)
         val liveFrame2 = listOf(
@@ -2700,8 +2701,8 @@ class DialogueLensEngineTest {
             )
         )
         val b2 = engine.computeLayout(project, 1_660L, liveFaces = liveFrame2).first()
-        assertNotNull(b2.tailTarget)
-        assertTrue(b2.tailTarget!!.x > b1.tailTarget!!.x)
+        val b2Tail = requireNotNull(b2.tailTarget)
+        assertTrue(b2Tail.x > b1Tail.x)
 
         // Frame 3: camera cuts away to silent listener on far right (0.78f); tail must NOT snap onto wrong person!
         val cutawayFrame = listOf(

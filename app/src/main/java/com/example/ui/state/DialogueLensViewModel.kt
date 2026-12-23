@@ -43,15 +43,23 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import com.example.BuildConfig
 import com.example.data.ai.AiCastDiscoveryResult
 import com.example.data.ai.AiCastSlotAssignment
 import com.example.data.ai.AiTranscribedCue
 import com.example.data.ai.AiTranslatedLine
+import com.example.data.ai.AppCheckDiagnostics
 import com.example.data.ai.OnDeviceTranslatorService
+import com.example.data.ai.OpenAiFallbackBackendClient
+import com.example.data.ai.OpenAiStatusOutcome
 import com.example.data.ai.ScoutHeartbeatService
 import com.example.data.ai.ScoutHeartbeatSnapshot
 import com.example.data.ai.ScoutHeartbeatStatus
+import com.example.data.ai.SubtitleBatchExecutionOutcome
+import com.example.data.ai.SubtitleFallbackOrchestrator
+import com.example.data.ai.SubtitleFallbackPolicy
 import com.example.data.ai.TranslationAiService
+import com.example.data.ai.TranslationProvider
 import com.example.data.model.BalloonStyleSettings
 import com.example.data.model.CachedVideoTranscript
 import com.example.data.model.CaptionDisplayMode
@@ -86,6 +94,14 @@ import com.example.data.subtitle.RawSubtitleCue
 import com.example.data.subtitle.SubtitleParser
 import com.example.data.subtitle.YouTubeCaptionFetcher
 import com.example.domain.attribution.SpeakerAttributionEngine
+import com.example.domain.audio.CaptureUidFilterMode
+import com.example.domain.audio.CapturedAudioArtifact
+import com.example.domain.audio.CapturedAudioSlice
+import com.example.domain.audio.MediaProjectionCaptureService
+import com.example.domain.audio.PlaybackAudioCaptureCoordinator
+import com.example.domain.audio.PlaybackCaptureState
+import com.example.domain.audio.PlaybackCaptureStatus
+import com.example.domain.audio.PlaybackClockObservation
 import com.example.domain.export.VideoExporter
 import com.example.domain.layout.BalloonLayoutEngine
 import com.example.domain.layout.PlacedBalloon
@@ -115,146 +131,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
-import com.squareup.moshi.Moshi
-import com.squareup.moshi.Types
-import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 private const val TAG = "DialogueLensViewModel"
-
-sealed interface AnalysisStatus {
-    data object Ready : AnalysisStatus
-    data class Processing(
-        val phaseLabel: String,
-        val progress: Float,
-        val analyzedUpToMs: Long,
-        val totalMs: Long,
-    ) : AnalysisStatus
-    data class Error(val message: String) : AnalysisStatus
-}
-
-sealed interface ScoutCaptionState {
-    data object Idle : ScoutCaptionState
-    data class FetchingCaptions(val message: String) : ScoutCaptionState
-    data class AiTranscribing(
-        val message: String,
-        val completedWindows: Int = 0,
-        val cuesSoFar: Int = 0,
-    ) : ScoutCaptionState
-    data class Ready(
-        val sourceLabel: String,
-        val cueCount: Int,
-        val speakerCount: Int,
-    ) : ScoutCaptionState
-    data class Error(
-        val message: String,
-        val canRetryAi: Boolean = true,
-        val isPausedMidVideo: Boolean = false,
-        val isQuotaExhausted: Boolean = false,
-    ) : ScoutCaptionState
-}
-
-data class SpeakerGlossaryToast(
-    val id: Long,
-    val speakerId: String,
-    val isRename: Boolean,
-    val title: String,
-    val detail: String,
-    val accentIndex: Int,
-    val isUnknown: Boolean,
-)
-
-enum class AppDestination(val label: String) {
-    WATCH("Watch"),
-    LIBRARY("Library"),
-    STUDIO("Studio"),
-}
-
-data class DialogueLensUiState(
-    val project: DialogueLensProject = DemoScenarioFactory.createDemoProject(),
-    val savedProjects: List<DialogueLensProject> = emptyList(),
-    val activeDestination: AppDestination = AppDestination.LIBRARY,
-    val isPlaying: Boolean = false,
-    val isMuted: Boolean = false,
-    val currentTimeMs: Long = 600L,
-    val displayMode: CaptionDisplayMode = CaptionDisplayMode.BALLOONS,
-    val styleSettings: BalloonStyleSettings = BalloonStyleSettings(),
-    val isEditMode: Boolean = false,
-    val selectedEventId: String? = null,
-    val placedBalloons: List<PlacedBalloon> = emptyList(),
-    val analysisStatus: AnalysisStatus = AnalysisStatus.Ready,
-    val scoutCaptionState: ScoutCaptionState = ScoutCaptionState.Idle,
-    val youtubeNativeCcTrackCount: Int? = null,
-    val youtubeNativeCcLang: String = "",
-    val youtubeNativeCcState: YouTubeNativeCcState = YouTubeNativeCcState.LOADING,
-    val youtubeNativeCcTrackEnabled: Boolean = false,
-    val youtubeNativeCcProbeBlocked: Boolean = false,
-    val scoutDiagnosticDetail: String = "",
-    val activeSpeakerToast: SpeakerGlossaryToast? = null,
-    val statusBanner: String? = null,
-    val isTranslatingAi: Boolean = false,
-    val characterColorMemory: Map<String, Int> = emptyMap(),
-    val streamPlayRequest: Pair<Int, Boolean>? = null,
-    val youtubeSeekRequest: Pair<Int, Long>? = null,
-    val dualInstanceEnabled: Boolean = true,
-    val isCinemaIntroActive: Boolean = false,
-    val introRemainingMs: Long = 0L,
-    val introTotalDurationMs: Long = LookaheadWindowPlanner.INTRO_DURATION_MS,
-    val requiredOpeningLeadWindows: Int = 1,
-    val isOpeningSpeakersReady: Boolean = false,
-    val isScoutCatchUpBuffering: Boolean = false,
-    val scoutTimeMs: Long = 0L,
-    val scoutedUpToMs: Long = 0L,
-    val scoutStatusText: String = "",
-    val scoutPlayRequest: Pair<Int, Boolean>? = null,
-    val scoutSeekRequest: Pair<Int, Long>? = null,
-    val showScoutMonitorPip: Boolean = false,
-    val playbackSpeed: Float = 1.0f,
-    val isFullscreenTheater: Boolean = false,
-    val canUndo: Boolean = false,
-    val exportProgress: Float? = null,
-    val glossaryEntries: List<GlossaryEntry> = emptyList(),
-    val showStartLauncher: Boolean = true,
-    val hasPendingPlayIntro: Boolean = false,
-    val quickPickerEventId: String? = null,
-    val resumeAfterQuickPicker: Boolean = false,
-    val quotaSaverMode: QuotaSaverMode = QuotaSaverMode.PRO_ACCURACY,
-    val scoutHeartbeat: ScoutHeartbeatSnapshot = ScoutHeartbeatSnapshot(),
-    val subtitlePrepState: SubtitlePrepState = SubtitlePrepState.Idle,
-    val selectedPrepFormat: SubtitleParser.SubtitleExportFormat = SubtitleParser.SubtitleExportFormat.SRT,
-    val liveFaceExclusionRects: List<NormalizedRect> = emptyList(),
-    val bufferedWindowRanges: List<TimeWindowRange> = emptyList(),
-    val scoutCompletedWindows: Int = 0,
-    val scoutTotalWindows: Int = 0,
-    val scoutFailedSliceCount: Int = 0,
-    val coverageSummary: CoverageSummary = CoverageSummary(),
-    val transcriptDiagnostics: TranscriptDiagnostics = TranscriptDiagnostics(),
-    val viewerWebNav: WebNavigationState = WebNavigationState(),
-    val scoutWebNav: WebNavigationState = WebNavigationState(),
-    val viewerWebNavCommand: WebNavCommand? = null,
-    val scoutWebNavCommand: WebNavCommand? = null,
-    val showScoutBrowserModal: Boolean = false,
-    val selectedHealBeaconId: String? = null,
-    val isDialoguePanelExpanded: Boolean = true,
-    val activeChapter: VideoChapter? = null,
-    val humanReadiness: HumanReadableReadiness = HumanReadableReadiness(
-        label = "Ready",
-        detail = "Choose a video to begin.",
-        tone = ReadinessTone.READY,
-    ),
-    val mediaCapabilities: MediaCapabilities = MediaSourceAdapterRegistry.default.capabilitiesFor(
-        DemoScenarioFactory.createDemoProject().videoSource,
-    ),
-    val readinessSnapshot: PlaybackReadinessSnapshot = PlaybackReadinessSnapshot(),
-    val visualStabilitySnapshot: VisualStabilityDiagnosticsSnapshot = VisualStabilityDiagnosticsSnapshot(),
-    val sentinelSnapshot: SentinelInspectorSnapshot = SentinelInspectorSnapshot(),
-    val releaseSnapshot: ReleasedPlaybackSnapshot = ReleasedPlaybackSnapshot(),
-    val youtubeCapabilities: YouTubeCapabilityReport = YouTubeCapabilityReport(),
-    val hasCompletedOnboarding: Boolean = true,
-    val seekGeneration: Long = 0L,
-    val measurementEpoch: Long = 0L,
-)
 
 class DialogueLensViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -267,10 +147,25 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     private val contextEngine = HierarchicalContextEngine()
     private val autoSelfHealDetector = AutoSelfHealDetector()
     private val translationAiService = TranslationAiService()
+    private val openAiFallbackClient = OpenAiFallbackBackendClient(
+        secretsApiKeyProvider = { BuildConfig.OPENAI_API_KEY },
+    )
+    private val subtitleFallbackOrchestrator = SubtitleFallbackOrchestrator(openAiFallbackClient)
     private val scoutHeartbeatService = ScoutHeartbeatService(
         probeFlashLite = { translationAiService.pingFlashLiteHealth() },
     )
     private val onDeviceTranslator = OnDeviceTranslatorService()
+
+    private fun currentFallbackPolicy(): SubtitleFallbackPolicy {
+        val st = _uiState.value
+        return SubtitleFallbackPolicy(
+            openAiFallbackEnabled = st.openAiFallbackEnabled,
+            backendUrl = st.openAiBackendUrl,
+            spendingCapUsd = st.openAiSpendingCapUsd.toDouble(),
+            initialSpentUsd = st.openAiSpentUsd,
+        )
+    }
+
     private val subtitlePreGenerator = SubtitlePreGenerator(
         projectStore = projectStore,
         videoAnalyzer = videoAnalyzer,
@@ -279,6 +174,8 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         translationAiService = translationAiService,
         scoutHeartbeatService = scoutHeartbeatService,
         onDeviceTranslator = onDeviceTranslator,
+        openAiFallbackClient = openAiFallbackClient,
+        fallbackPolicyProvider = { currentFallbackPolicy() },
     )
     private val segmentExecutor = ResilientYouTubeSegmentExecutor(scoutHeartbeatService)
     private val videoExporter = VideoExporter(appContext)
@@ -308,6 +205,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     private var lastHandledShareText: String? = null
     private var nextStreamCommandSeq = 0
     private var nextScoutCommandSeq = 0
+    private var lastStreamPlayDispatchedAtMs = 0L
     private var lastScoutSeekSentAtMs = 0L
     private var lastScoutSeekTargetMs = -1L
     private val scoutCompletedExtents = mutableListOf<TimeWindowRange>()
@@ -343,6 +241,10 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     private val settledAttributedEventIds = mutableSetOf<String>()
     private var lastSceneSideResetKey: String = ""
     private var lastDetectorFrameId: Long = -1L
+    private val recentCapturedContextLines = ArrayDeque<String>()
+    private var audioBridgeTelemetryJob: Job? = null
+    private var audioBridgeSliceJob: Job? = null
+    private val processedCaptureArtifactIds = mutableSetOf<String>()
 
     internal fun configureRollingBoundaryPolicyForTest(policy: RollingBoundaryPolicy) {
         sentinelCoordinator.configurePolicy(policy)
@@ -493,15 +395,25 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         startMs: Long,
         endMs: Long,
     ): List<DialogueEvent> {
-        val outside = existingEvents.filterNot { it.startTimeMs in startMs until endMs }
+        val lockedOverlapping = existingEvents.filter {
+            it.lockedByUser && (it.startTimeMs in startMs until endMs || (it.startTimeMs < endMs && it.endTimeMs > startMs))
+        }
+        val outside = existingEvents.filterNot { existing ->
+            existing.startTimeMs in startMs until endMs ||
+                (!existing.lockedByUser &&
+                    releasedIntervalEvents.any { incoming ->
+                        LookaheadWindowPlanner.areDuplicateUtterances(existing, incoming)
+                    })
+        }
         val lockedInside = existingEvents.filter { it.startTimeMs in startMs until endMs && it.lockedByUser }
-        if (lockedInside.isEmpty()) {
+        if (lockedOverlapping.isEmpty()) {
             return (outside + releasedIntervalEvents).sortedBy { it.startTimeMs }
         }
         val filteredIncoming = releasedIntervalEvents.filter { incoming ->
-            lockedInside.none { locked ->
+            lockedOverlapping.none { locked ->
                 locked.id == incoming.id ||
-                    (incoming.startTimeMs < locked.endTimeMs && incoming.endTimeMs > locked.startTimeMs)
+                    (incoming.startTimeMs < locked.endTimeMs && incoming.endTimeMs > locked.startTimeMs &&
+                        LookaheadWindowPlanner.areSpeakersCompatible(locked.speakerId, incoming.speakerId))
             }
         }
         return (outside + lockedInside + filteredIncoming).sortedBy { it.startTimeMs }
@@ -717,11 +629,14 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 } else {
                     null
                 }
+                lastStreamPlayDispatchedAtMs = System.currentTimeMillis()
                 playbackClockAnchor.reset(targetMs, cur.playbackSpeed, playing = true)
                 _uiState.update { s ->
                     s.copy(
                         isPlaying = true,
+                        hasPendingPlayIntro = false,
                         isCinemaIntroActive = false,
+                        introRemainingMs = 0L,
                         isScoutCatchUpBuffering = false,
                         currentTimeMs = targetMs,
                         youtubeSeekRequest = seekSeq?.let { it to targetMs } ?: s.youtubeSeekRequest,
@@ -731,7 +646,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 }
             }
             VideoSourceKind.DEMO_SCENARIO -> {
-                _uiState.update { it.copy(isPlaying = true, readinessSnapshot = consumed) }
+                _uiState.update { it.copy(isPlaying = true, hasPendingPlayIntro = false, readinessSnapshot = consumed) }
             }
         }
         return consumed
@@ -962,6 +877,39 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         }
 
         viewModelScope.launch {
+            projectStore.openAiFallbackPreferencesFlow.collect { prefs ->
+                val hasSecretsKey = OpenAiFallbackBackendClient.isUsableSecret(BuildConfig.OPENAI_API_KEY)
+                val hasBackendUrl = OpenAiFallbackBackendClient.normalizeAndValidateBackendUrl(prefs.backendUrl) != null
+                val effectiveEnabled = if (prefs.hasExplicitOverride) {
+                    prefs.enabled && (hasBackendUrl || hasSecretsKey)
+                } else {
+                    hasSecretsKey
+                }
+                _uiState.update { cur ->
+                    val effectiveSpent = if (hasBackendUrl) cur.openAiSpentUsd else prefs.localSpentUsd
+                    val capReached = prefs.spendingCapUsd <= 0f || effectiveSpent >= prefs.spendingCapUsd.toDouble()
+                    cur.copy(
+                        openAiFallbackEnabled = effectiveEnabled,
+                        openAiBackendUrl = prefs.backendUrl,
+                        openAiSpendingCapUsd = prefs.spendingCapUsd,
+                        openAiSpentUsd = effectiveSpent,
+                        openAiBackendConfigured = hasBackendUrl || hasSecretsKey || cur.openAiBackendConfigured,
+                        openAiCapReached = capReached,
+                        openAiFallbackStatusMessage = cur.openAiFallbackStatusMessage.ifBlank {
+                            when {
+                                hasSecretsKey && !hasBackendUrl && effectiveEnabled ->
+                                    "AI Studio Secret (OPENAI_API_KEY) ready on Gemini quota exhaustion."
+                                hasSecretsKey && !hasBackendUrl && !effectiveEnabled ->
+                                    "AI Studio Secret detected (fallback currently turned off)."
+                                else -> ""
+                            }
+                        },
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
             scoutHeartbeatService.snapshot.collect { snap ->
                 _uiState.update { it.copy(scoutHeartbeat = snap) }
             }
@@ -1037,6 +985,49 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             inMemoryTranslationCache.putAll(projectStore.loadTranslationCache())
             refreshSavedProjects()
             recomputeBalloons()
+        }
+
+        audioBridgeTelemetryJob = viewModelScope.launch {
+            PlaybackAudioCaptureCoordinator.state.collect { captureState ->
+                readinessController.setLiveCaptureMode(captureState.isCaptureActive)
+                _uiState.update { cur ->
+                    val isYt = cur.project.videoSource.kind == VideoSourceKind.YOUTUBE_COMPLIANT
+                    val updatedYtCaps = if (!isYt) {
+                        cur.youtubeCapabilities
+                    } else {
+                        val hasVerifiedWav = captureState.verifiedSliceCount > 0
+                        val latestSha = captureState.latestArtifact?.sha256Prefix.orEmpty()
+                        val detail = when {
+                            hasVerifiedWav -> "AudioPlaybackCapture (${captureState.verifiedSliceCount} verified WAV, sha256:${latestSha})"
+                            captureState.isCaptureActive -> captureState.statusMessage
+                            else -> cur.youtubeCapabilities.captureProvenanceDetail
+                        }
+                        val nextProv = if (!cur.youtubeCapabilities.hasProgrammaticCaptions && hasVerifiedWav) {
+                            "AudioPlaybackCapture 1x live (${captureState.verifiedSliceCount} WAV slice(s))"
+                        } else {
+                            cur.youtubeCapabilities.captionProvenance
+                        }
+                        cur.youtubeCapabilities.copy(
+                            hasPlaybackCaptureConsent = captureState.isCaptureActive || hasVerifiedWav,
+                            hasVerifiedAudioArtifact = hasVerifiedWav,
+                            hasRawAudioAccess = hasVerifiedWav,
+                            hasAheadOfPlaybackAccess = false,
+                            captionProvenance = nextProv,
+                            captureProvenanceDetail = detail,
+                        )
+                    }
+                    cur.copy(
+                        playbackCaptureState = captureState,
+                        youtubeCapabilities = updatedYtCaps,
+                    )
+                }
+            }
+        }
+
+        audioBridgeSliceJob = viewModelScope.launch {
+            PlaybackAudioCaptureCoordinator.emittedSlices.collect { slice ->
+                processCapturedPlaybackAudioSlice(slice)
+            }
         }
 
         startPlaybackTicker()
@@ -1121,6 +1112,206 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     fun switchToZeroCloudFallback() {
         setQuotaSaverMode(QuotaSaverMode.ZERO_CLOUD)
+    }
+
+    fun updateOpenAiBackendUrl(rawUrl: String) {
+        val trimmed = rawUrl.trim()
+        val validated = OpenAiFallbackBackendClient.normalizeAndValidateBackendUrl(trimmed)
+        val hasSecretsKey = openAiFallbackClient.hasUsableSecretsKey()
+        val currentlyEnabled = _uiState.value.openAiFallbackEnabled && (validated != null || (trimmed.isBlank() && hasSecretsKey))
+        val cap = _uiState.value.openAiSpendingCapUsd
+        _uiState.update {
+            it.copy(
+                openAiBackendUrl = trimmed,
+                openAiFallbackEnabled = currentlyEnabled,
+                openAiCapReached = false,
+                openAiFallbackStatusMessage = when {
+                    trimmed.isBlank() && hasSecretsKey -> "AI Studio Secret (OPENAI_API_KEY) ready on Gemini quota exhaustion."
+                    trimmed.isBlank() -> "Backend not configured."
+                    validated == null -> "Enter a valid https:// backend URL."
+                    else -> ""
+                },
+            )
+        }
+        viewModelScope.launch {
+            projectStore.saveOpenAiFallbackPreferences(
+                enabled = currentlyEnabled,
+                backendUrl = trimmed,
+                spendingCapUsd = cap,
+                explicitOverride = false,
+                allowSecretWithoutUrl = hasSecretsKey,
+            )
+            if (validated != null || hasSecretsKey) {
+                refreshOpenAiBackendStatus()
+            }
+        }
+    }
+
+    fun updateOpenAiSpendingCapUsd(capUsd: Float) {
+        val safeCap = if (capUsd.isFinite()) capUsd.coerceIn(0f, 100f) else 2.0f
+        val cur = _uiState.value
+        val hasSecretsKey = openAiFallbackClient.hasUsableSecretsKey()
+        _uiState.update {
+            it.copy(
+                openAiSpendingCapUsd = safeCap,
+                openAiCapReached = safeCap <= 0f || it.openAiSpentUsd >= safeCap.toDouble(),
+            )
+        }
+        viewModelScope.launch {
+            projectStore.saveOpenAiFallbackPreferences(
+                enabled = cur.openAiFallbackEnabled,
+                backendUrl = cur.openAiBackendUrl,
+                spendingCapUsd = safeCap,
+                explicitOverride = true,
+                allowSecretWithoutUrl = hasSecretsKey,
+            )
+            if (openAiFallbackClient.isFallbackTargetAvailable(cur.openAiBackendUrl)) {
+                when (val res = openAiFallbackClient.updateSpendingCap(cur.openAiBackendUrl, safeCap.toDouble(), cur.openAiSpentUsd)) {
+                    is OpenAiStatusOutcome.Success -> applyBackendStatusSnapshot(res.status)
+                    is OpenAiStatusOutcome.Unauthorized -> {
+                        _uiState.update { it.copy(openAiFallbackStatusMessage = res.reason) }
+                    }
+                    is OpenAiStatusOutcome.Error -> {
+                        _uiState.update { it.copy(openAiFallbackStatusMessage = res.reason) }
+                    }
+                }
+            }
+        }
+    }
+
+    fun requestEnableOpenAiFallback() {
+        val cur = _uiState.value
+        if (!openAiFallbackClient.isFallbackTargetAvailable(cur.openAiBackendUrl)) {
+            _uiState.update {
+                it.copy(
+                    openAiFallbackEnabled = false,
+                    showOpenAiFallbackConfirmDialog = false,
+                    openAiFallbackStatusMessage = "Add OPENAI_API_KEY in AI Studio Secrets or configure an https:// backend URL.",
+                    statusBanner = "OpenAI fallback isn't configured.",
+                )
+            }
+            return
+        }
+        _uiState.update { it.copy(showOpenAiFallbackConfirmDialog = true) }
+    }
+
+    fun confirmEnableOpenAiFallback() {
+        val cur = _uiState.value
+        val hasSecretsKey = openAiFallbackClient.hasUsableSecretsKey()
+        if (!openAiFallbackClient.isFallbackTargetAvailable(cur.openAiBackendUrl)) {
+            _uiState.update {
+                it.copy(
+                    showOpenAiFallbackConfirmDialog = false,
+                    openAiFallbackEnabled = false,
+                    openAiFallbackStatusMessage = "OpenAI fallback isn't configured.",
+                )
+            }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                showOpenAiFallbackConfirmDialog = false,
+                openAiFallbackEnabled = true,
+                openAiCapReached = false,
+                openAiFallbackStatusMessage = "Enabled (standby until Gemini quota is exhausted).",
+            )
+        }
+        viewModelScope.launch {
+            projectStore.saveOpenAiFallbackPreferences(
+                enabled = true,
+                backendUrl = cur.openAiBackendUrl,
+                spendingCapUsd = cur.openAiSpendingCapUsd,
+                explicitOverride = true,
+                allowSecretWithoutUrl = hasSecretsKey,
+            )
+            openAiFallbackClient.updateSpendingCap(cur.openAiBackendUrl, cur.openAiSpendingCapUsd.toDouble(), cur.openAiSpentUsd)
+            refreshOpenAiBackendStatus()
+        }
+    }
+
+    fun dismissOpenAiFallbackConfirmDialog() {
+        _uiState.update { it.copy(showOpenAiFallbackConfirmDialog = false) }
+    }
+
+    fun disableOpenAiFallback() {
+        val cur = _uiState.value
+        val hasSecretsKey = openAiFallbackClient.hasUsableSecretsKey()
+        _uiState.update {
+            it.copy(
+                showOpenAiFallbackConfirmDialog = false,
+                openAiFallbackEnabled = false,
+                translationProvider = if (it.translationProvider == TranslationProvider.OPENAI_FALLBACK) {
+                    TranslationProvider.PAUSED
+                } else {
+                    it.translationProvider
+                },
+                openAiFallbackStatusMessage = "Paid OpenAI fallback disabled.",
+            )
+        }
+        viewModelScope.launch {
+            projectStore.saveOpenAiFallbackPreferences(
+                enabled = false,
+                backendUrl = cur.openAiBackendUrl,
+                spendingCapUsd = cur.openAiSpendingCapUsd,
+                explicitOverride = true,
+                allowSecretWithoutUrl = hasSecretsKey,
+            )
+        }
+    }
+
+    fun refreshOpenAiBackendStatus() {
+        val st = _uiState.value
+        if (!openAiFallbackClient.isFallbackTargetAvailable(st.openAiBackendUrl)) {
+            _uiState.update {
+                it.copy(
+                    openAiBackendConfigured = false,
+                    openAiFallbackStatusMessage = "Add OPENAI_API_KEY in AI Studio Secrets or configure an https:// backend URL.",
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            when (val res = openAiFallbackClient.fetchStatus(st.openAiBackendUrl, st.openAiSpentUsd, st.openAiSpendingCapUsd.toDouble())) {
+                is OpenAiStatusOutcome.Success -> applyBackendStatusSnapshot(res.status)
+                is OpenAiStatusOutcome.Unauthorized -> {
+                    _uiState.update {
+                        it.copy(
+                            openAiBackendConfigured = false,
+                            openAiFallbackStatusMessage = res.reason,
+                        )
+                    }
+                }
+                is OpenAiStatusOutcome.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            openAiBackendConfigured = false,
+                            openAiFallbackStatusMessage = res.reason,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applyBackendStatusSnapshot(spend: com.example.data.ai.OpenAiBackendSpendSnapshot) {
+        if (spend.viaSecretsKey) {
+            viewModelScope.launch {
+                projectStore.saveLocalOpenAiSpentUsd(spend.spentUsd)
+            }
+        }
+        _uiState.update { cur ->
+            val sourceLabel = if (spend.viaSecretsKey) "AI Studio Secret" else "Backend"
+            cur.copy(
+                openAiBackendConfigured = spend.configured,
+                openAiSpentUsd = spend.spentUsd,
+                openAiCapReached = spend.capReached,
+                openAiFallbackStatusMessage = when {
+                    !spend.configured -> "Backend connected, but OPENAI_API_KEY is unset."
+                    spend.capReached -> "Spending cap reached ($${String.format(java.util.Locale.US, "%.4f", spend.spentUsd)} / $${String.format(java.util.Locale.US, "%.2f", spend.capUsd)})."
+                    else -> "$sourceLabel ready (${spend.model}) · $${String.format(java.util.Locale.US, "%.4f", spend.spentUsd)} / $${String.format(java.util.Locale.US, "%.2f", spend.capUsd)} used."
+                },
+            )
+        }
     }
 
     private fun startPlaybackTicker() {
@@ -2041,6 +2232,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun dismissScoutCatchUpBuffering() {
+        introJob?.cancel()
         val state = _uiState.value
         val bypassSnap = readinessController.onUserWatchNowBypass()
         sentinelCoordinator.onViewerPauseChanged(
@@ -2048,7 +2240,13 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             acknowledgedPositionMs = state.currentTimeMs,
             durationMs = state.project.videoSource.durationMs,
         )
-        if (!state.isScoutCatchUpBuffering && !state.readinessSnapshot.isBufferingHoldActive) {
+        val canStartPlayback = state.isScoutCatchUpBuffering ||
+            state.isCinemaIntroActive ||
+            state.readinessSnapshot.isBufferingHoldActive ||
+            state.readinessSnapshot.waitTimedOut ||
+            state.readinessSnapshot.state == PlaybackReadinessState.PLAYBACK_OR_ANALYSIS_ERROR ||
+            !state.isPlaying
+        if (!canStartPlayback) {
             _uiState.update { it.copy(readinessSnapshot = bypassSnap) }
             return
         }
@@ -2057,6 +2255,9 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             VideoSourceKind.LOCAL_MP4 -> {
                 _uiState.update {
                     it.copy(
+                        hasPendingPlayIntro = false,
+                        isCinemaIntroActive = false,
+                        introRemainingMs = 0L,
                         isScoutCatchUpBuffering = false,
                         isPlaying = true,
                         readinessSnapshot = bypassSnap,
@@ -2069,9 +2270,13 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             VideoSourceKind.YOUTUBE_COMPLIANT,
             VideoSourceKind.WEB_STREAM -> {
                 val cmdSeq = ++nextStreamCommandSeq
+                lastStreamPlayDispatchedAtMs = System.currentTimeMillis()
                 playbackClockAnchor.reset(state.currentTimeMs, state.playbackSpeed, playing = true)
                 _uiState.update {
                     it.copy(
+                        hasPendingPlayIntro = false,
+                        isCinemaIntroActive = false,
+                        introRemainingMs = 0L,
                         isScoutCatchUpBuffering = false,
                         isPlaying = true,
                         streamPlayRequest = cmdSeq to true,
@@ -2083,6 +2288,9 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             VideoSourceKind.DEMO_SCENARIO -> {
                 _uiState.update {
                     it.copy(
+                        hasPendingPlayIntro = false,
+                        isCinemaIntroActive = false,
+                        introRemainingMs = 0L,
                         isScoutCatchUpBuffering = false,
                         isPlaying = true,
                         readinessSnapshot = bypassSnap,
@@ -2098,8 +2306,14 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         if (state.quickPickerEventId != null) {
             _uiState.update { it.copy(quickPickerEventId = null, resumeAfterQuickPicker = false) }
         }
-        if (state.isCinemaIntroActive || state.isScoutCatchUpBuffering || state.readinessSnapshot.isBufferingHoldActive) {
-            if (state.readinessSnapshot.userIntent == UserPlaybackIntent.PLAY) {
+        val isHoldingOrTimedOut = state.isCinemaIntroActive ||
+            state.isScoutCatchUpBuffering ||
+            state.readinessSnapshot.isBufferingHoldActive ||
+            state.readinessSnapshot.waitTimedOut ||
+            state.readinessSnapshot.state == PlaybackReadinessState.PLAYBACK_OR_ANALYSIS_ERROR
+        if (isHoldingOrTimedOut) {
+            val isActivelyWaitingOrPlaying = state.isPlaying || state.readinessSnapshot.willAutoResumeWhenReady
+            if (isActivelyWaitingOrPlaying) {
                 introJob?.cancel()
                 pausePlayback()
                 _uiState.update {
@@ -2109,6 +2323,10 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                         isOpeningSpeakersReady = false,
                     )
                 }
+            } else if (state.readinessSnapshot.waitTimedOut ||
+                state.readinessSnapshot.state == PlaybackReadinessState.PLAYBACK_OR_ANALYSIS_ERROR
+            ) {
+                dismissScoutCatchUpBuffering()
             } else {
                 val playSnap = executePendingAutoResumeIfNeeded(
                     readinessController.onUserPlayRequested(state.currentTimeMs, coverageLedger)
@@ -2119,12 +2337,66 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                     durationMs = state.project.videoSource.durationMs,
                 )
                 wakeScheduler("user_play_during_hold")
-                _uiState.update {
-                    it.copy(
-                        isScoutCatchUpBuffering = playSnap.isBufferingHoldActive,
-                        readinessSnapshot = playSnap,
-                        sentinelSnapshot = sentinelCoordinator.inspectorSnapshot(),
-                    )
+                val canPlayNow = !playSnap.isBufferingHoldActive &&
+                    playSnap.state != PlaybackReadinessState.PLAYBACK_OR_ANALYSIS_ERROR
+                if (canPlayNow && !_uiState.value.isPlaying) {
+                    introJob?.cancel()
+                    when (state.project.videoSource.kind) {
+                        VideoSourceKind.LOCAL_MP4 -> {
+                            playbackClockAnchor.reset(state.currentTimeMs, state.playbackSpeed, playing = true)
+                            exoPlayer.play()
+                            _uiState.update {
+                                it.copy(
+                                    isPlaying = true,
+                                    hasPendingPlayIntro = false,
+                                    isCinemaIntroActive = false,
+                                    introRemainingMs = 0L,
+                                    isScoutCatchUpBuffering = false,
+                                    readinessSnapshot = playSnap,
+                                    sentinelSnapshot = sentinelCoordinator.inspectorSnapshot(),
+                                )
+                            }
+                        }
+                        VideoSourceKind.YOUTUBE_COMPLIANT,
+                        VideoSourceKind.WEB_STREAM -> {
+                            val cmdSeq = ++nextStreamCommandSeq
+                            lastStreamPlayDispatchedAtMs = System.currentTimeMillis()
+                            playbackClockAnchor.reset(state.currentTimeMs, state.playbackSpeed, playing = true)
+                            _uiState.update {
+                                it.copy(
+                                    isPlaying = true,
+                                    hasPendingPlayIntro = false,
+                                    isCinemaIntroActive = false,
+                                    introRemainingMs = 0L,
+                                    isScoutCatchUpBuffering = false,
+                                    streamPlayRequest = cmdSeq to true,
+                                    readinessSnapshot = playSnap,
+                                    sentinelSnapshot = sentinelCoordinator.inspectorSnapshot(),
+                                )
+                            }
+                        }
+                        VideoSourceKind.DEMO_SCENARIO -> {
+                            _uiState.update {
+                                it.copy(
+                                    isPlaying = true,
+                                    hasPendingPlayIntro = false,
+                                    isCinemaIntroActive = false,
+                                    introRemainingMs = 0L,
+                                    isScoutCatchUpBuffering = false,
+                                    readinessSnapshot = playSnap,
+                                    sentinelSnapshot = sentinelCoordinator.inspectorSnapshot(),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isScoutCatchUpBuffering = playSnap.isBufferingHoldActive,
+                            readinessSnapshot = playSnap,
+                            sentinelSnapshot = sentinelCoordinator.inspectorSnapshot(),
+                        )
+                    }
                 }
             }
             return
@@ -2135,12 +2407,55 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             state.dualInstanceEnabled &&
             kind != VideoSourceKind.DEMO_SCENARIO
         ) {
-            val playSnap = readinessController.onUserPlayRequested(state.currentTimeMs, coverageLedger)
+            val playSnap = executePendingAutoResumeIfNeeded(
+                readinessController.onUserPlayRequested(state.currentTimeMs, coverageLedger)
+            )
             sentinelCoordinator.onViewerPauseChanged(
                 paused = false,
                 acknowledgedPositionMs = state.currentTimeMs,
                 durationMs = state.project.videoSource.durationMs,
             )
+            val canStartImmediately = !playSnap.isBufferingHoldActive &&
+                playSnap.state != PlaybackReadinessState.PLAYBACK_OR_ANALYSIS_ERROR
+            if (canStartImmediately) {
+                when (kind) {
+                    VideoSourceKind.LOCAL_MP4 -> {
+                        exoPlayer.play()
+                        playbackClockAnchor.reset(state.currentTimeMs, state.playbackSpeed, playing = true)
+                        _uiState.update {
+                            it.copy(
+                                isPlaying = true,
+                                hasPendingPlayIntro = false,
+                                isCinemaIntroActive = false,
+                                introRemainingMs = 0L,
+                                isScoutCatchUpBuffering = false,
+                                readinessSnapshot = playSnap,
+                                sentinelSnapshot = sentinelCoordinator.inspectorSnapshot(),
+                            )
+                        }
+                    }
+                    VideoSourceKind.YOUTUBE_COMPLIANT,
+                    VideoSourceKind.WEB_STREAM -> {
+                        val cmdSeq = ++nextStreamCommandSeq
+                        lastStreamPlayDispatchedAtMs = System.currentTimeMillis()
+                        playbackClockAnchor.reset(state.currentTimeMs, state.playbackSpeed, playing = true)
+                        _uiState.update {
+                            it.copy(
+                                isPlaying = true,
+                                hasPendingPlayIntro = false,
+                                isCinemaIntroActive = false,
+                                introRemainingMs = 0L,
+                                isScoutCatchUpBuffering = false,
+                                streamPlayRequest = cmdSeq to true,
+                                readinessSnapshot = playSnap,
+                                sentinelSnapshot = sentinelCoordinator.inspectorSnapshot(),
+                            )
+                        }
+                    }
+                    VideoSourceKind.DEMO_SCENARIO -> Unit
+                }
+                return
+            }
             val leadWins = LookaheadWindowPlanner.recommendedOpeningLeadWindows(state.project.videoSource.durationMs)
             val initStatus = when (kind) {
                 VideoSourceKind.LOCAL_MP4 ->
@@ -2171,7 +2486,9 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         }
         val nextPlaying = !state.isPlaying
         val nextReadiness = if (nextPlaying) {
-            readinessController.onUserPlayRequested(state.currentTimeMs, coverageLedger)
+            executePendingAutoResumeIfNeeded(
+                readinessController.onUserPlayRequested(state.currentTimeMs, coverageLedger)
+            )
         } else {
             readinessController.onUserPauseRequested(state.currentTimeMs)
         }
@@ -2199,6 +2516,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             VideoSourceKind.YOUTUBE_COMPLIANT,
             VideoSourceKind.WEB_STREAM -> {
                 val cmdSeq = ++nextStreamCommandSeq
+                lastStreamPlayDispatchedAtMs = if (allowImmediateMediaPlay) System.currentTimeMillis() else 0L
                 playbackClockAnchor.reset(state.currentTimeMs, state.playbackSpeed, playing = allowImmediateMediaPlay)
                 _uiState.update { cur ->
                     cur.copy(
@@ -2223,6 +2541,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun pausePlayback() {
+        lastStreamPlayDispatchedAtMs = 0L
         val cur = _uiState.value
         val kind = cur.project.videoSource.kind
         val pausedSnap = readinessController.onUserPauseRequested(cur.currentTimeMs)
@@ -2358,6 +2677,11 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     fun onYouTubePlaybackState(positionMs: Long, durationMs: Long, isPlaying: Boolean) {
         val safePos = positionMs.coerceAtLeast(0L)
+        if (isPlaying) {
+            lastStreamPlayDispatchedAtMs = 0L
+        }
+        val withinStartupPlayGrace = !isPlaying &&
+            (System.currentTimeMillis() - lastStreamPlayDispatchedAtMs) < 4_500L
         _uiState.update { state ->
             if (state.project.videoSource.kind != VideoSourceKind.YOUTUBE_COMPLIANT) return@update state
             val updatedProj = if (durationMs > 1000L && durationMs != state.project.videoSource.durationMs) {
@@ -2369,6 +2693,8 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             } else {
                 state.project
             }
+            val keepUiPlaying = isPlaying ||
+                (withinStartupPlayGrace && state.isPlaying && state.readinessSnapshot.userIntent == UserPlaybackIntent.PLAY)
             playbackClockAnchor.reconcileRemoteSample(
                 reportedPosMs = safePos,
                 speed = state.playbackSpeed,
@@ -2386,14 +2712,27 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             )
             state.copy(
                 project = updatedProj,
-                isPlaying = isPlaying,
-                hasPendingPlayIntro = if (isPlaying) false else state.hasPendingPlayIntro,
+                isPlaying = keepUiPlaying,
+                hasPendingPlayIntro = if (keepUiPlaying) false else state.hasPendingPlayIntro,
                 currentTimeMs = presentationMs,
                 placedBalloons = balloons,
                 activeChapter = activeChapter,
             )
         }
         val latestState = _uiState.value
+        val activeYtVideoId = latestState.project.videoSource.youtubeVideoId.orEmpty()
+        if (activeYtVideoId.isNotBlank()) {
+            PlaybackAudioCaptureCoordinator.updatePlaybackClock(
+                PlaybackClockObservation(
+                    videoId = activeYtVideoId,
+                    mediaPositionMs = latestState.currentTimeMs,
+                    isPlaying = isPlaying,
+                    isMuted = latestState.isMuted,
+                    isAdPlaying = latestState.isYouTubeAdPlaying,
+                    playbackSpeed = latestState.playbackSpeed,
+                )
+            )
+        }
         val readinessSnap = executePendingAutoResumeIfNeeded(
             readinessController.onPlayerPositionSample(
                 reportedPositionMs = latestState.currentTimeMs,
@@ -2406,6 +2745,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             readinessSnap.userIntent == UserPlaybackIntent.PAUSE
         val pauseSeq = if (shouldForceStreamPause && isPlaying) ++nextStreamCommandSeq else null
         if (shouldForceStreamPause) {
+            lastStreamPlayDispatchedAtMs = 0L
             playbackClockAnchor.reset(latestState.currentTimeMs, latestState.playbackSpeed, playing = false)
         }
         // Ignore stale pre-seek position callbacks until the player acknowledges the seek destination
@@ -2568,6 +2908,387 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
+    fun onYouTubeAdStateChanged(isAdPlaying: Boolean) {
+        _uiState.update { cur ->
+            if (cur.isYouTubeAdPlaying == isAdPlaying) cur else cur.copy(isYouTubeAdPlaying = isAdPlaying)
+        }
+        val cur = _uiState.value
+        val ytVid = cur.project.videoSource.youtubeVideoId.orEmpty()
+        if (ytVid.isNotBlank()) {
+            PlaybackAudioCaptureCoordinator.updatePlaybackClock(
+                PlaybackClockObservation(
+                    videoId = ytVid,
+                    mediaPositionMs = cur.currentTimeMs,
+                    isPlaying = cur.isPlaying,
+                    isMuted = cur.isMuted,
+                    isAdPlaying = isAdPlaying,
+                    playbackSpeed = cur.playbackSpeed,
+                )
+            )
+        }
+    }
+
+    fun openAudioCaptureConsentSheet() {
+        _uiState.update { it.copy(showAudioCaptureConsentSheet = true) }
+    }
+
+    fun dismissAudioCaptureConsentSheet() {
+        _uiState.update { it.copy(showAudioCaptureConsentSheet = false) }
+    }
+
+    fun onAudioCapturePermissionDenied(reason: String) {
+        _uiState.update {
+            it.copy(
+                showAudioCaptureConsentSheet = false,
+                statusBanner = reason,
+            )
+        }
+        PlaybackAudioCaptureCoordinator.markPermissionDenied(reason)
+    }
+
+    fun onMediaProjectionConsentResult(resultCode: Int, resultData: android.content.Intent?) {
+        _uiState.update { it.copy(showAudioCaptureConsentSheet = false) }
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) {
+            PlaybackAudioCaptureCoordinator.markUnsupportedOs()
+            _uiState.update { it.copy(statusBanner = "AudioPlaybackCapture requires Android 10 or newer") }
+            return
+        }
+        if (resultCode != android.app.Activity.RESULT_OK || resultData == null) {
+            PlaybackAudioCaptureCoordinator.markPermissionDenied("MediaProjection audio consent declined")
+            _uiState.update { it.copy(statusBanner = "MediaProjection audio consent was cancelled") }
+            return
+        }
+        val cur = _uiState.value
+        val ytVid = cur.project.videoSource.youtubeVideoId.orEmpty()
+        if (ytVid.isNotBlank()) {
+            PlaybackAudioCaptureCoordinator.updatePlaybackClock(
+                PlaybackClockObservation(
+                    videoId = ytVid,
+                    mediaPositionMs = cur.currentTimeMs,
+                    isPlaying = cur.isPlaying,
+                    isMuted = cur.isMuted,
+                    isAdPlaying = cur.isYouTubeAdPlaying,
+                    playbackSpeed = cur.playbackSpeed,
+                )
+            )
+        }
+        readinessController.setLiveCaptureMode(true)
+        MediaProjectionCaptureService.startCapture(appContext, resultCode, resultData)
+        if (cur.isMuted) {
+            _uiState.update {
+                it.copy(statusBanner = "Audio capture active — unmute the YouTube player to capture spoken dialogue")
+            }
+        } else {
+            _uiState.update {
+                it.copy(statusBanner = "Listening to in-app playback audio (1x live capture)")
+            }
+        }
+    }
+
+    fun stopAudioPlaybackCapture() {
+        readinessController.setLiveCaptureMode(false)
+        PlaybackAudioCaptureCoordinator.requestStop(appContext)
+        _uiState.update { it.copy(statusBanner = "Playback audio capture stopped") }
+    }
+
+    fun setAudioCaptureUidFilterMode(mode: CaptureUidFilterMode) {
+        PlaybackAudioCaptureCoordinator.setUidFilterMode(mode)
+    }
+
+    fun setAudioCaptureSliceDurationSec(seconds: Int) {
+        PlaybackAudioCaptureCoordinator.setSliceDurationSec(seconds)
+    }
+
+    fun getLatestCapturedWavBytes(): Pair<CapturedAudioArtifact, ByteArray>? {
+        val slice = PlaybackAudioCaptureCoordinator.getCachedWavSlice() ?: return null
+        return slice.artifact to slice.wavBytes
+    }
+
+    fun buildAudioCaptureProofJson(): String = PlaybackAudioCaptureCoordinator.buildProofReportJson()
+
+    fun buildShareableDiagnosticsReport(): String = formatPartialPlaybackDiagnosticsReport(
+        state = _uiState.value,
+        liveStabilitySnapshot = layoutEngine.stabilityDiagnostics.snapshot(),
+        appCheckSummary = AppCheckDiagnostics.summaryLine(),
+    )
+
+    fun notifyDiagnosticsCopied() {
+        _uiState.update { it.copy(statusBanner = "Diagnostics copied — paste anywhere.") }
+    }
+
+    internal suspend fun processCapturedPlaybackAudioSlice(slice: CapturedAudioSlice) {
+        val artifact = slice.artifact
+        if (!processedCaptureArtifactIds.add(artifact.artifactId)) return
+
+        val state = _uiState.value
+        val proj = state.project
+        if (proj.videoSource.kind != VideoSourceKind.YOUTUBE_COMPLIANT) return
+        val projVid = proj.videoSource.youtubeVideoId.orEmpty()
+        if (projVid.isNotBlank() && projVid != artifact.videoId) return
+
+        val sliceStartMs = artifact.mediaStartMs.coerceAtLeast(0L)
+        val sliceEndMs = artifact.mediaEndMs.coerceAtLeast(sliceStartMs + 1_000L)
+        val requestCtx = captureWorkRequestContext(proj, state.quotaSaverMode)
+
+        if (state.quotaSaverMode == QuotaSaverMode.ZERO_CLOUD || quotaCircuitBreakerTripped) {
+            PlaybackAudioCaptureCoordinator.updateArtifactInferenceResult(
+                artifactId = artifact.artifactId,
+                aiInferenceMs = 0L,
+                releaseGateMs = 0L,
+                providerLabel = "Skipped (Zero-Cloud / Quota Guard)",
+                modelLabel = "none",
+                rawJapaneseLines = emptyList(),
+                englishCueLines = emptyList(),
+                errorNote = "WAV artifact recorded (${artifact.wavByteCount} bytes), cloud ASR paused",
+            )
+            return
+        }
+
+        coverageLedger.recordWindowRequested()
+        coverageLedger.markInProgress(sliceStartMs, sliceEndMs)
+        val preferLite = state.quotaSaverMode == QuotaSaverMode.QUOTA_SAVER || downgradedToLiteForStream
+        val aiStartNano = System.nanoTime()
+
+        val result = translationAiService.transcribeAndTranslateAudioDetailed(
+            wavBytes = slice.wavBytes,
+            chunkStartMs = sliceStartMs,
+            sourceLanguage = proj.sourceLanguage,
+            targetLanguage = proj.targetLanguage,
+            glossary = (proj.glossary + state.glossaryEntries).distinctBy { it.term.trim().lowercase() },
+            audioMimeType = "audio/wav",
+            preferLiteModel = preferLite,
+            chunkDurationMs = artifact.durationMs,
+            priorContextLines = recentCapturedContextLines.toList(),
+        )
+        val aiElapsedMs = ((System.nanoTime() - aiStartNano) / 1_000_000L).coerceAtLeast(1L)
+
+        if (!isRequestContextCurrent(requestCtx)) {
+            coverageLedger.recordOutcome(
+                startMs = sliceStartMs,
+                endMs = sliceEndMs,
+                status = CoverageStatus.PENDING,
+                source = SubtitleSourceKind.AI_DRAFT,
+                incrementRetry = false,
+            )
+            return
+        }
+
+        if (result.isFailure) {
+            val err = result.exceptionOrNull()
+            if (TranslationAiService.isQuotaOrCreditExhaustedError(err)) {
+                quotaCircuitBreakerTripped = true
+            }
+            val errMsg = err?.localizedMessage?.take(140) ?: "Gemini audio transcription failed"
+            PlaybackAudioCaptureCoordinator.updateArtifactInferenceResult(
+                artifactId = artifact.artifactId,
+                aiInferenceMs = aiElapsedMs,
+                releaseGateMs = 0L,
+                providerLabel = "Firebase AI Logic",
+                modelLabel = if (preferLite) "gemini-3.5-flash-lite" else "gemini-3.8-flash",
+                rawJapaneseLines = emptyList(),
+                englishCueLines = emptyList(),
+                errorNote = errMsg,
+            )
+            coverageLedger.recordOutcome(
+                startMs = sliceStartMs,
+                endMs = sliceEndMs,
+                status = CoverageStatus.FAILED,
+                source = SubtitleSourceKind.AI_DRAFT,
+                failureReason = errMsg,
+                incrementRetry = true,
+            )
+            syncCoverageUiState()
+            return
+        }
+
+        val detailed = result.getOrThrow()
+        val gateStartNano = System.nanoTime()
+        coverageLedger.recordWindowCompleted()
+
+        if (detailed.outcome == TranscriptionOutcome.VERIFIED_SILENCE || detailed.cues.isEmpty()) {
+            val note = if (detailed.outcome == TranscriptionOutcome.VERIFIED_SILENCE) {
+                "Verified non-speech / instrumental segment"
+            } else {
+                detailed.diagnosticNote.ifBlank { "No spoken dialogue extracted from slice" }
+            }
+            val (silenceOutcome, silenceSnap) = stageAndReviewIntervalThroughReleaseGate(
+                project = _uiState.value.project,
+                intervalId = "ytcap_${artifact.artifactId}",
+                startMs = sliceStartMs,
+                endMs = sliceEndMs,
+                events = emptyList(),
+                speakers = _uiState.value.project.speakers,
+                sessionToken = requestCtx.sessionToken,
+                seekGeneration = requestCtx.seekGeneration,
+                isConfirmedSilence = detailed.outcome == TranscriptionOutcome.VERIFIED_SILENCE,
+                hasIndependentAudioOrFrameEvidence = true,
+                elapsedProcessingMs = aiElapsedMs,
+                expectedConfigFingerprint = requestCtx.configFingerprint,
+            )
+            val gateElapsedMs = ((System.nanoTime() - gateStartNano) / 1_000_000L).coerceAtLeast(0L)
+            PlaybackAudioCaptureCoordinator.updateArtifactInferenceResult(
+                artifactId = artifact.artifactId,
+                aiInferenceMs = aiElapsedMs,
+                releaseGateMs = gateElapsedMs,
+                providerLabel = "Firebase AI Logic",
+                modelLabel = detailed.modelUsed,
+                rawJapaneseLines = emptyList(),
+                englishCueLines = emptyList(),
+                errorNote = note,
+            )
+            _uiState.update { it.copy(releaseSnapshot = silenceSnap) }
+            if (detailed.outcome == TranscriptionOutcome.VERIFIED_SILENCE) {
+                coverageLedger.recordOutcome(
+                    startMs = sliceStartMs,
+                    endMs = sliceEndMs,
+                    status = silenceOutcome?.coverageStatus ?: CoverageStatus.VERIFIED_SILENCE,
+                    source = SubtitleSourceKind.AI_DRAFT,
+                )
+            }
+            syncCoverageUiState()
+            return
+        }
+
+        val latestProj = _uiState.value.project
+        var rawEvents = detailed.cues.map { c ->
+            DialogueEvent(
+                id = SubtitleParser.newEventId(),
+                startTimeMs = c.startMs.coerceAtLeast(sliceStartMs),
+                endTimeMs = c.endMs.coerceAtMost(sliceEndMs + 1_200L).coerceAtLeast(c.startMs + 800L),
+                sourceText = c.sourceText,
+                translatedText = c.naturalTranslation,
+                literalText = c.literalTranslation,
+                romanization = c.romanization,
+                speakerId = null,
+                speakerConfidence = 0.62f,
+                faceTrackId = null,
+                faceConfidence = 0f,
+                shotId = "shot_1",
+                dialogueType = c.dialogueType,
+                placementMode = if (c.dialogueType == DialogueType.SPOKEN) {
+                    PlacementMode.NEUTRAL_FALLBACK
+                } else {
+                    PlacementMode.EDGE_DOCKED
+                },
+                contextCueReason = c.contextReason,
+                culturalNote = c.culturalNote,
+            )
+        }
+
+        // Fill any missing translation with ML Kit on-device fallback when cross-language is requested.
+        val missingTranslations = rawEvents.filter { evt ->
+            evt.sourceText.isNotBlank() &&
+                evt.translatedText.isBlank() &&
+                !isSameResolvedLanguage(latestProj.sourceLanguage, latestProj.targetLanguage, listOf(evt.sourceText))
+        }
+        if (missingTranslations.isNotEmpty()) {
+            val offlineRes = onDeviceTranslator.translateEventsOffline(
+                events = missingTranslations,
+                sourceLanguage = latestProj.sourceLanguage.takeUnless {
+                    it.equals("Auto-Detect", ignoreCase = true)
+                } ?: "Japanese",
+                targetLanguage = latestProj.targetLanguage,
+            ).getOrNull().orEmpty()
+            if (offlineRes.isNotEmpty()) {
+                rawEvents = rawEvents.map { evt ->
+                    val fallback = offlineRes[evt.id]
+                    if (!fallback.isNullOrBlank() && evt.translatedText.isBlank()) {
+                        evt.copy(translatedText = fallback)
+                    } else {
+                        evt
+                    }
+                }
+            }
+        }
+
+        val paced = SubtitleParser.applyReadingPacingGuardrails(rawEvents)
+        val mergeReport = LookaheadWindowPlanner.mergeWindowDialogueEventsWithReport(
+            existing = latestProj.dialogueEvents.filterNot {
+                it.sourceText.startsWith("Embedded YouTube Player active") ||
+                    it.sourceText.startsWith("Web Cinema ready")
+            },
+            incoming = paced,
+            windowStartMs = sliceStartMs,
+            windowEndMs = sliceEndMs + 1_200L,
+        )
+        coverageLedger.recordDuplicateDecisions(mergeReport.decisions)
+        val (updatedSpeakers, attributed) = attributionEngine.assignSpeakers(
+            events = mergeReport.events,
+            shots = latestProj.shots,
+            faceTracks = latestProj.faceTracks,
+            existingSpeakers = latestProj.speakers,
+            rememberedCharacterColors = _uiState.value.characterColorMemory,
+        )
+        if (!isRequestContextCurrent(requestCtx)) return
+
+        val intervalEvents = attributed.filter { it.startTimeMs in sliceStartMs until (sliceEndMs + 1_000L) }
+        val (reviewOutcome, releaseSnap) = stageAndReviewIntervalThroughReleaseGate(
+            project = latestProj.copy(speakers = updatedSpeakers, dialogueEvents = attributed),
+            intervalId = "ytcap_${artifact.artifactId}",
+            startMs = sliceStartMs,
+            endMs = sliceEndMs,
+            events = intervalEvents,
+            speakers = updatedSpeakers,
+            sessionToken = requestCtx.sessionToken,
+            seekGeneration = requestCtx.seekGeneration,
+            isConfirmedSilence = false,
+            hasIndependentAudioOrFrameEvidence = true,
+            elapsedProcessingMs = aiElapsedMs,
+            expectedConfigFingerprint = requestCtx.configFingerprint,
+        )
+        val gateElapsedMs = ((System.nanoTime() - gateStartNano) / 1_000_000L).coerceAtLeast(0L)
+
+        val rawJpLines = rawEvents.map { it.sourceText.trim() }.filter { it.isNotBlank() }
+        val enLines = rawEvents.map { it.translatedText.trim().ifBlank { it.sourceText.trim() } }.filter { it.isNotBlank() }
+        rawJpLines.takeLast(3).forEach { line ->
+            recentCapturedContextLines.addLast(line)
+            while (recentCapturedContextLines.size > 4) {
+                recentCapturedContextLines.removeFirst()
+            }
+        }
+
+        PlaybackAudioCaptureCoordinator.updateArtifactInferenceResult(
+            artifactId = artifact.artifactId,
+            aiInferenceMs = aiElapsedMs,
+            releaseGateMs = gateElapsedMs,
+            providerLabel = "Firebase AI Logic",
+            modelLabel = detailed.modelUsed,
+            rawJapaneseLines = rawJpLines,
+            englishCueLines = enLines,
+            errorNote = if (reviewOutcome == null) "Staged pending release gate" else null,
+        )
+
+        if (reviewOutcome == null) {
+            _uiState.update { it.copy(releaseSnapshot = releaseSnap) }
+            return
+        }
+
+        val coverageStatus = when {
+            detailed.outcome == TranscriptionOutcome.PARTIAL_SUCCESS -> CoverageStatus.PARTIAL_RECOVERY
+            reviewOutcome.coverageStatus == CoverageStatus.VERIFIED_DIALOGUE -> CoverageStatus.VERIFIED_DIALOGUE
+            else -> CoverageStatus.RELEASED_FALLBACK
+        }
+        publishReleasedEventsToProject(
+            startMs = sliceStartMs,
+            endMs = sliceEndMs,
+            releasedEvents = reviewOutcome.repairedEvents,
+            coverageStatus = coverageStatus,
+            source = SubtitleSourceKind.AI_DRAFT,
+            speakers = updatedSpeakers,
+            persistYouTubeCacheSessionToken = requestCtx.sessionToken,
+        )
+        _uiState.update { cur ->
+            cur.copy(
+                scoutCaptionState = ScoutCaptionState.Ready(
+                    sourceLabel = "AudioPlaybackCapture (${SubtitleParser.formatCompactTime(sliceStartMs)}–${SubtitleParser.formatCompactTime(sliceEndMs)})",
+                    cueCount = cur.project.dialogueEvents.size,
+                    speakerCount = cur.project.speakers.size,
+                ),
+                scoutStatusText = "Live AudioPlaybackCapture · ${SubtitleParser.formatCompactTime(sliceStartMs)}–${SubtitleParser.formatCompactTime(sliceEndMs)}",
+            )
+        }
+    }
+
     fun dismissSpeakerToast() {
         speakerToastJob?.cancel()
         _uiState.update { it.copy(activeSpeakerToast = null) }
@@ -2638,6 +3359,11 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun onWebStreamPlaybackState(positionMs: Long, durationMs: Long, isPlaying: Boolean) {
+        if (isPlaying) {
+            lastStreamPlayDispatchedAtMs = 0L
+        }
+        val withinStartupPlayGrace = !isPlaying &&
+            (System.currentTimeMillis() - lastStreamPlayDispatchedAtMs) < 4_500L
         _uiState.update { state ->
             if (state.project.videoSource.kind != VideoSourceKind.WEB_STREAM) return@update state
             val updatedProj = if (durationMs > 1000L && durationMs != state.project.videoSource.durationMs) {
@@ -2650,6 +3376,8 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 state.project
             }
             val safePos = positionMs.coerceAtLeast(0L)
+            val keepUiPlaying = isPlaying ||
+                (withinStartupPlayGrace && state.isPlaying && state.readinessSnapshot.userIntent == UserPlaybackIntent.PLAY)
             playbackClockAnchor.reconcileRemoteSample(
                 reportedPosMs = safePos,
                 speed = state.playbackSpeed,
@@ -2667,7 +3395,8 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             )
             state.copy(
                 project = updatedProj,
-                isPlaying = isPlaying,
+                isPlaying = keepUiPlaying,
+                hasPendingPlayIntro = if (keepUiPlaying) false else state.hasPendingPlayIntro,
                 currentTimeMs = presentationMs,
                 placedBalloons = balloons,
                 activeChapter = activeChapter,
@@ -2687,6 +3416,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             readinessSnap.userIntent == UserPlaybackIntent.PAUSE
         val pauseSeq = if (shouldForceStreamPause && isPlaying) ++nextStreamCommandSeq else null
         if (shouldForceStreamPause) {
+            lastStreamPlayDispatchedAtMs = 0L
             playbackClockAnchor.reset(snap.currentTimeMs, snap.playbackSpeed, playing = false)
         }
         if (!readinessSnap.diagnostics.isSeekInFlight && !sentinelCoordinator.isScrubberPreviewActive()) {
@@ -2739,6 +3469,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         if (capturedEvents.isEmpty()) return
 
         lastCapturedWebTrackSignature = rawJson
+        val sessionToken = activeSessionToken.get()
         viewModelScope.launch {
             val (speakers, attributed) = attributionEngine.assignSpeakers(
                 events = capturedEvents,
@@ -2747,17 +3478,30 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 existingSpeakers = current.speakers,
                 rememberedCharacterColors = _uiState.value.characterColorMemory,
             )
+            if (!isCurrentSession(sessionToken, current.id)) return@launch
+            val latestProj = _uiState.value.project
+            val effectiveDur = maxOf(
+                latestProj.videoSource.durationMs,
+                attributed.maxOfOrNull { it.endTimeMs } ?: 0L,
+            ).coerceAtLeast(1_000L)
+            coverageLedger.markAuthoritativeTrack(
+                durationMs = effectiveDur,
+                events = attributed,
+                source = SubtitleSourceKind.EMBEDDED_TRACK,
+            )
             updateProject(
-                current.copy(
+                latestProj.copy(
                     subtitleSource = SubtitleSourceKind.EMBEDDED_TRACK,
                     speakers = speakers,
                     dialogueEvents = attributed,
                 ),
                 banner = "Captured ${attributed.size} web captions — overriding bottom track with balloons",
             )
+            _uiState.update { it.copy(isOpeningSpeakersReady = true) }
+            syncCoverageUiState()
             val needsTranslation = !isSameResolvedLanguage(
-                sourceLanguage = current.sourceLanguage,
-                targetLanguage = current.targetLanguage,
+                sourceLanguage = latestProj.sourceLanguage,
+                targetLanguage = latestProj.targetLanguage,
                 sampleTexts = attributed.map { it.sourceText },
             )
             if (needsTranslation) {
@@ -2821,11 +3565,14 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun skipCinemaIntro() {
-        val bypassSnap = readinessController.onUserWatchNowBypass()
-        _uiState.update { it.copy(readinessSnapshot = bypassSnap) }
-        if (!_uiState.value.isCinemaIntroActive) return
         introJob?.cancel()
-        finishIntroAndStartViewer()
+        if (_uiState.value.isCinemaIntroActive) {
+            val bypassSnap = readinessController.onUserWatchNowBypass()
+            _uiState.update { it.copy(readinessSnapshot = bypassSnap) }
+            finishIntroAndStartViewer()
+        } else {
+            dismissScoutCatchUpBuffering()
+        }
     }
 
     fun onScoutYouTubePlaybackState(positionMs: Long, durationMs: Long, isPlaying: Boolean) {
@@ -3651,7 +4398,9 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             while (isActive) {
                 delay(100L)
                 val cur = _uiState.value
-                if (cur.project.id != projectId) return@launch
+                if (cur.project.id != projectId || !cur.isCinemaIntroActive || cur.isPlaying) {
+                    return@launch
+                }
                 val curDurationMs = cur.project.videoSource.durationMs
                 val activeMaxIntroMs = LookaheadWindowPlanner.recommendedIntroMaxDurationMs(curDurationMs)
                 val requiredLeadWins = LookaheadWindowPlanner.recommendedOpeningLeadWindows(curDurationMs)
@@ -3674,6 +4423,12 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                     hasRealSubs &&
                     completedOpenCount >= requiredLeadWins
 
+                val evalSnap = executePendingAutoResumeIfNeeded(
+                    readinessController.evaluateCoverage(coverageLedger)
+                )
+                if (_uiState.value.isPlaying || !_uiState.value.isCinemaIntroActive) {
+                    return@launch
+                }
                 val effectiveScoutPos = maxOf(cur.scoutTimeMs, cur.scoutedUpToMs)
                 val readyStatus = if (allOpeningWinsReady) {
                     if (requireFullSevenSeconds) {
@@ -3690,12 +4445,14 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 }
 
                 _uiState.update {
+                    if (!it.isCinemaIntroActive || it.isPlaying) return@update it
                     it.copy(
                         introRemainingMs = remaining,
                         introTotalDurationMs = activeMaxIntroMs,
                         requiredOpeningLeadWindows = requiredLeadWins,
                         isOpeningSpeakersReady = allOpeningWinsReady,
                         scoutStatusText = readyStatus,
+                        readinessSnapshot = evalSnap,
                     )
                 }
 
@@ -3713,7 +4470,12 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                     break
                 }
             }
-            if (isActive && _uiState.value.project.id == projectId) {
+            val endState = _uiState.value
+            if (isActive &&
+                endState.project.id == projectId &&
+                endState.isCinemaIntroActive &&
+                !endState.isPlaying
+            ) {
                 finishIntroAndStartViewer()
             }
         }
@@ -3722,14 +4484,19 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     private fun finishIntroAndStartViewer() {
         val state = _uiState.value
         val kind = state.project.videoSource.kind
-        val evaluated = readinessController.evaluateCoverage(coverageLedger)
+        val rawEval = readinessController.evaluateCoverage(coverageLedger)
+        val evaluated = rawEval.pendingAutoResume?.let {
+            readinessController.consumeAutoResumeDirective(it.id)
+        } ?: rawEval
+        val targetMs = evaluated.targetPositionMs.coerceAtLeast(0L)
         val allowAutoStart = kind != VideoSourceKind.DEMO_SCENARIO &&
             evaluated.userIntent == UserPlaybackIntent.PLAY &&
             !evaluated.isBufferingHoldActive &&
             evaluated.state != PlaybackReadinessState.PLAYBACK_OR_ANALYSIS_ERROR
 
-        playbackClockAnchor.reset(0L, state.playbackSpeed, playing = allowAutoStart)
+        playbackClockAnchor.reset(targetMs, state.playbackSpeed, playing = allowAutoStart)
         if (!allowAutoStart) {
+            lastStreamPlayDispatchedAtMs = 0L
             if (kind == VideoSourceKind.LOCAL_MP4) {
                 exoPlayer.pause()
             }
@@ -3746,7 +4513,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                         evaluated.state != PlaybackReadinessState.PLAYBACK_OR_ANALYSIS_ERROR,
                     isScoutCatchUpBuffering = evaluated.isBufferingHoldActive && evaluated.userIntent != UserPlaybackIntent.PAUSE,
                     isPlaying = false,
-                    currentTimeMs = 0L,
+                    currentTimeMs = targetMs,
                     streamPlayRequest = pauseSeq?.let { it to false } ?: cur.streamPlayRequest,
                     readinessSnapshot = evaluated,
                 )
@@ -3756,13 +4523,20 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
         when (kind) {
             VideoSourceKind.LOCAL_MP4 -> {
-                exoPlayer.seekTo(0L)
+                if (kotlin.math.abs(exoPlayer.currentPosition - targetMs) > 1_500L) {
+                    exoPlayer.seekTo(targetMs)
+                }
                 exoPlayer.play()
             }
             VideoSourceKind.YOUTUBE_COMPLIANT,
             VideoSourceKind.WEB_STREAM -> {
                 val playSeq = ++nextStreamCommandSeq
-                val seekSeq = ++nextStreamCommandSeq
+                val seekSeq = if (kotlin.math.abs(state.currentTimeMs - targetMs) > 1_500L) {
+                    ++nextStreamCommandSeq
+                } else {
+                    null
+                }
+                lastStreamPlayDispatchedAtMs = System.currentTimeMillis()
                 _uiState.update { cur ->
                     cur.copy(
                         isCinemaIntroActive = false,
@@ -3770,8 +4544,8 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                         isOpeningSpeakersReady = false,
                         isScoutCatchUpBuffering = false,
                         isPlaying = true,
-                        currentTimeMs = 0L,
-                        youtubeSeekRequest = seekSeq to 0L,
+                        currentTimeMs = targetMs,
+                        youtubeSeekRequest = seekSeq?.let { it to targetMs } ?: cur.youtubeSeekRequest,
                         streamPlayRequest = playSeq to true,
                         readinessSnapshot = evaluated,
                     )
@@ -3786,7 +4560,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 introRemainingMs = 0L,
                 isOpeningSpeakersReady = false,
                 isScoutCatchUpBuffering = false,
-                currentTimeMs = 0L,
+                currentTimeMs = targetMs,
                 isPlaying = kind == VideoSourceKind.LOCAL_MP4,
                 readinessSnapshot = evaluated,
             )
@@ -3809,6 +4583,20 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         val nextMuted = !_uiState.value.isMuted
         exoPlayer.volume = if (nextMuted) 0f else 1f
         _uiState.update { it.copy(isMuted = nextMuted) }
+        val cur = _uiState.value
+        val ytVid = cur.project.videoSource.youtubeVideoId.orEmpty()
+        if (ytVid.isNotBlank()) {
+            PlaybackAudioCaptureCoordinator.updatePlaybackClock(
+                PlaybackClockObservation(
+                    videoId = ytVid,
+                    mediaPositionMs = cur.currentTimeMs,
+                    isPlaying = cur.isPlaying,
+                    isMuted = nextMuted,
+                    isAdPlaying = cur.isYouTubeAdPlaying,
+                    playbackSpeed = cur.playbackSpeed,
+                )
+            )
+        }
     }
 
     fun setDisplayMode(mode: CaptionDisplayMode) {
@@ -5545,13 +6333,38 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 }
             }
 
-            if (quotaMode == QuotaSaverMode.ZERO_CLOUD || quotaCircuitBreakerTripped) {
+            if (quotaMode == QuotaSaverMode.ZERO_CLOUD) {
                 if (!silentBackground) {
                     _uiState.update {
                         it.copy(
                             isTranslatingAi = false,
                             analysisStatus = AnalysisStatus.Ready,
+                            translationProvider = TranslationProvider.PAUSED,
                             statusBanner = "Zero-Cloud mode active — keeping existing subtitles.",
+                        )
+                    }
+                }
+                return@launch
+            }
+
+            val fallbackPolicy = currentFallbackPolicy()
+            val hasValidFallbackBackend = fallbackPolicy.openAiFallbackEnabled &&
+                openAiFallbackClient.isFallbackTargetAvailable(fallbackPolicy.backendUrl)
+
+            if (quotaCircuitBreakerTripped && !hasValidFallbackBackend) {
+                val msg = if (fallbackPolicy.openAiFallbackEnabled) {
+                    "OpenAI fallback backend isn't configured. Pausing remaining translation and keeping completed captions."
+                } else {
+                    "Gemini quota exhausted. OpenAI fallback is off by default — keeping existing subtitles."
+                }
+                if (!silentBackground) {
+                    _uiState.update {
+                        it.copy(
+                            isTranslatingAi = false,
+                            analysisStatus = AnalysisStatus.Ready,
+                            translationProvider = TranslationProvider.PAUSED,
+                            openAiFallbackStatusMessage = msg,
+                            statusBanner = msg,
                         )
                     }
                 }
@@ -5562,6 +6375,16 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 _uiState.update {
                     it.copy(
                         isTranslatingAi = true,
+                        translationProvider = if (quotaCircuitBreakerTripped && hasValidFallbackBackend) {
+                            TranslationProvider.OPENAI_FALLBACK
+                        } else {
+                            TranslationProvider.GEMINI
+                        },
+                        statusBanner = if (quotaCircuitBreakerTripped && hasValidFallbackBackend) {
+                            "Using OpenAI fallback."
+                        } else {
+                            it.statusBanner
+                        },
                         analysisStatus = AnalysisStatus.Processing(
                             phaseLabel = if (isSameLanguage) {
                                 "Enhancing SDH cues & speakers (${uncachedEvents.size} lines)..."
@@ -5591,112 +6414,214 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 val requestCtx = captureWorkRequestContext(effectiveProjectForCtx, quotaMode)
 
                 val translatedById = mutableMapOf<String, AiTranslatedLine>()
-                var activeTier = LookaheadWindowPlanner.initialExecutionTier(
+                val activeTier = LookaheadWindowPlanner.initialExecutionTier(
                     quotaSaverMode = quotaMode,
                     quotaCircuitBreakerTripped = quotaCircuitBreakerTripped,
                     downgradedToLite = downgradedToLiteForStream,
                 )
-                var offset = 0
                 var undoPushed = false
-                while (offset < uncachedEvents.size) {
-                    if (!canInvokeCloudAi(requestCtx, enforceBoundary = false)) break
-                    val chunkStartIdx = offset
-                    val end = minOf(offset + 12, uncachedEvents.size)
-                    val chunk = uncachedEvents.subList(chunkStartIdx, end)
-                    val priorContext = if (chunkStartIdx > 0) {
-                        uncachedEvents.subList(maxOf(0, chunkStartIdx - 3), chunkStartIdx).map { prev ->
-                            val prevTr = translatedById[prev.id]?.naturalTranslation ?: prev.translatedText
-                            prev.copy(translatedText = prevTr)
-                        }
-                    } else {
-                        emptyList()
-                    }
-                    var useLite = activeTier != ScoutExecutionTier.BEST_AI
-                    var result = scoutHeartbeatService.executeWithBackoffRetry(
-                        modelName = if (useLite) "gemini-3.5-flash-lite" else "gemini-3.8-flash",
-                        maxRetries = 2,
-                        onWarmToken = {
-                            com.example.data.ai.awaitWarmAppCheckToken(forceRefresh = true, timeoutMs = 4_000L)
-                        },
-                        shouldContinue = { canInvokeCloudAi(requestCtx, enforceBoundary = false) },
-                    ) {
-                        translationAiService.translateBatch(
-                            events = chunk,
-                            sourceLanguage = current.sourceLanguage,
-                            targetLanguage = targetLang,
-                            speakers = _uiState.value.project.speakers,
-                            glossary = mergedGlossary,
-                            priorContextLines = priorContext,
-                            videoContext = buildVideoContextString(_uiState.value.project),
-                            preferLiteModel = useLite,
-                            onDiscoveredSpeakerUpdates = { updates ->
-                                if (isRequestContextCurrent(requestCtx)) {
-                                    applyLiveSpeakerUpdates(current.id, updates)
-                                }
-                            },
-                        )
-                    }
-                    if (!isRequestContextCurrent(requestCtx) ||
-                        result.exceptionOrNull() is ScoutHeartbeatService.ScoutExecutionGatedException
-                    ) {
-                        break
-                    }
-                    if (result.isFailure &&
-                        TranslationAiService.isQuotaOrCreditExhaustedError(result.exceptionOrNull()) &&
-                        activeTier == ScoutExecutionTier.BEST_AI
-                    ) {
-                        activeTier = LookaheadWindowPlanner.nextFallbackTierOnQuotaError(activeTier)
-                        downgradedToLiteForStream = true
-                        useLite = true
-                        if (!silentBackground) {
-                            _uiState.update {
-                                it.copy(statusBanner = "Best model credits depleted — switching to Flash-Lite...")
-                            }
-                        }
-                        result = scoutHeartbeatService.executeWithBackoffRetry(
-                            modelName = "gemini-3.5-flash-lite",
-                            maxRetries = 1,
-                            onWarmToken = {
-                                com.example.data.ai.awaitWarmAppCheckToken(forceRefresh = true, timeoutMs = 3_000L)
-                            },
-                            shouldContinue = { canInvokeCloudAi(requestCtx, enforceBoundary = false) },
-                        ) {
-                            translationAiService.translateBatch(
-                                events = chunk,
-                                sourceLanguage = current.sourceLanguage,
-                                targetLanguage = targetLang,
-                                speakers = _uiState.value.project.speakers,
-                                glossary = mergedGlossary,
-                                priorContextLines = priorContext,
-                                videoContext = buildVideoContextString(_uiState.value.project),
-                                preferLiteModel = true,
-                                onDiscoveredSpeakerUpdates = { updates ->
-                                    if (isRequestContextCurrent(requestCtx)) {
-                                        applyLiveSpeakerUpdates(current.id, updates)
-                                    }
+                var completedCount = 0
+
+                val orchestrationOutcome = subtitleFallbackOrchestrator.translateSubtitleBatches(
+                    events = uncachedEvents,
+                    sourceLanguage = current.sourceLanguage,
+                    targetLanguage = targetLang,
+                    glossary = mergedGlossary,
+                    policy = fallbackPolicy,
+                    initialBatchSize = 12,
+                    startPreferLite = activeTier != ScoutExecutionTier.BEST_AI,
+                    canContinue = {
+                        isRequestContextCurrent(requestCtx) && _uiState.value.quotaSaverMode != QuotaSaverMode.ZERO_CLOUD
+                    },
+                    onProviderUpdate = { provider, msg ->
+                        _uiState.update { cur ->
+                            cur.copy(
+                                translationProvider = provider,
+                                openAiFallbackStatusMessage = msg ?: cur.openAiFallbackStatusMessage,
+                                statusBanner = if (!silentBackground && !msg.isNullOrBlank()) {
+                                    msg
+                                } else if (provider == TranslationProvider.OPENAI_FALLBACK) {
+                                    "Using OpenAI fallback."
+                                } else {
+                                    cur.statusBanner
                                 },
                             )
                         }
-                        if (!isRequestContextCurrent(requestCtx) ||
-                            result.exceptionOrNull() is ScoutHeartbeatService.ScoutExecutionGatedException
+                    },
+                    onGeminiQuotaExhausted = {
+                        quotaCircuitBreakerTripped = true
+                        downgradedToLiteForStream = true
+                    },
+                    geminiTranslateBatch = { chunk, priorContext, useLite ->
+                        if (quotaCircuitBreakerTripped) {
+                            Result.failure(IllegalStateException("429 RESOURCE_EXHAUSTED Gemini quota exhausted"))
+                        } else {
+                            scoutHeartbeatService.executeWithBackoffRetry(
+                                modelName = if (useLite) "gemini-3.5-flash-lite" else "gemini-3.8-flash",
+                                maxRetries = 2,
+                                onWarmToken = {
+                                    com.example.data.ai.awaitWarmAppCheckToken(forceRefresh = true, timeoutMs = 4_000L)
+                                },
+                                shouldContinue = { canInvokeCloudAi(requestCtx, enforceBoundary = false) },
+                            ) {
+                                translationAiService.translateBatch(
+                                    events = chunk,
+                                    sourceLanguage = current.sourceLanguage,
+                                    targetLanguage = targetLang,
+                                    speakers = _uiState.value.project.speakers,
+                                    glossary = mergedGlossary,
+                                    priorContextLines = priorContext,
+                                    videoContext = buildVideoContextString(_uiState.value.project),
+                                    preferLiteModel = useLite,
+                                    onDiscoveredSpeakerUpdates = { updates ->
+                                        if (isRequestContextCurrent(requestCtx)) {
+                                            applyLiveSpeakerUpdates(current.id, updates)
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    },
+                    onBatchTranslated = { chunk, lines, provider ->
+                        val batchMap = mutableMapOf<String, AiTranslatedLine>()
+                        lines.forEach { line ->
+                            translatedById[line.id] = line
+                            if (provider == TranslationProvider.GEMINI) {
+                                cachedAiTurnHints[line.id] = line
+                            }
+                            batchMap[line.id] = line
+                        }
+                        chunk.forEach { evt ->
+                            val trLine = batchMap[evt.id]
+                            if (trLine != null && trLine.naturalTranslation.isNotBlank()) {
+                                autoAnalyzedEventIds.add(evt.id)
+                                inMemoryTranslationCache[ProjectStore.buildLineTranslationCacheKey(evt.sourceText, current.sourceLanguage, targetLang)] =
+                                    trLine.naturalTranslation
+                            }
+                        }
+                        val latestProj = _uiState.value.project
+                        if (latestProj.id == current.id &&
+                            latestProj.targetLanguage.equals(targetLang, ignoreCase = true) &&
+                            batchMap.isNotEmpty()
                         ) {
-                            break
+                            val dispatchedSrcById = chunk.associate { it.id to it.sourceText }
+                            projectStore.saveTranslationCache(inMemoryTranslationCache)
+                            val updatedEvents = SubtitleParser.applyReadingPacingGuardrails(
+                                latestProj.dialogueEvents.map { evt ->
+                                    val aiLine = batchMap[evt.id] ?: return@map evt
+                                    val expectedSrc = dispatchedSrcById[evt.id]
+                                    if (expectedSrc != null && evt.sourceText != expectedSrc) return@map evt
+                                    if (evt.lockedByUser && !evt.needsTranslation) return@map evt
+                                    if (aiLine.naturalTranslation.isBlank()) {
+                                        return@map evt.copy(needsTranslation = true)
+                                    }
+                                    evt.copy(
+                                        translatedText = aiLine.naturalTranslation,
+                                        literalText = aiLine.literalTranslation,
+                                        romanization = aiLine.romanization,
+                                        dialogueType = if (evt.lockedByUser || provider == TranslationProvider.OPENAI_FALLBACK) {
+                                            evt.dialogueType
+                                        } else {
+                                            aiLine.dialogueTypeHint
+                                        },
+                                        contextCueReason = aiLine.contextReason,
+                                        culturalNote = aiLine.culturalNote.ifBlank { evt.culturalNote },
+                                        needsTranslation = false,
+                                        stableCueKey = evt.stableCueKey.ifBlank { evt.id },
+                                    )
+                                }
+                            )
+                            val (updatedSpeakers, reAttributed) = attributionEngine.assignSpeakers(
+                                events = updatedEvents,
+                                shots = latestProj.shots,
+                                faceTracks = latestProj.faceTracks,
+                                existingSpeakers = latestProj.speakers,
+                                turnHints = cachedAiTurnHints,
+                                rememberedCharacterColors = _uiState.value.characterColorMemory,
+                            )
+                            if (!silentBackground && !undoPushed) {
+                                pushUndoSnapshot()
+                                undoPushed = true
+                            }
+                            val nextProj = latestProj.copy(
+                                targetLanguage = targetLang,
+                                speakers = updatedSpeakers,
+                                dialogueEvents = reAttributed,
+                                glossary = mergedGlossary,
+                            )
+                            updateProject(nextProj, banner = null)
+                            persistYouTubeVideoCache(nextProj, _uiState.value.scoutedUpToMs)
+                        }
+                    },
+                    onProgress = { completed, total, provider ->
+                        completedCount = completed
+                        if (!silentBackground) {
+                            val frac = 0.15f + 0.80f * (completed.toFloat() / total.coerceAtLeast(1))
+                            _uiState.update { cur ->
+                                cur.copy(
+                                    translationProvider = provider,
+                                    analysisStatus = AnalysisStatus.Processing(
+                                        phaseLabel = when {
+                                            provider == TranslationProvider.OPENAI_FALLBACK ->
+                                                "Using OpenAI fallback ($completed/$total)..."
+                                            isSameLanguage -> "Enhancing SDH cues ($completed/$total)..."
+                                            else -> "Translating into $targetLang ($completed/$total)..."
+                                        },
+                                        progress = frac.coerceIn(0.15f, 0.95f),
+                                        analyzedUpToMs = current.videoSource.durationMs,
+                                        totalMs = current.videoSource.durationMs,
+                                    ),
+                                )
+                            }
+                        }
+                    },
+                )
+
+                orchestrationOutcome.spendSnapshot?.let(::applyBackendStatusSnapshot)
+
+                when (orchestrationOutcome) {
+                    is SubtitleBatchExecutionOutcome.Completed -> {
+                        if (orchestrationOutcome.translatedCount == 0 && !silentBackground && !quotaCircuitBreakerTripped) {
+                            _uiState.update {
+                                it.copy(
+                                    isTranslatingAi = false,
+                                    analysisStatus = AnalysisStatus.Ready,
+                                    statusBanner = "Translation timed out or unavailable; keeping original text.",
+                                )
+                            }
+                        } else if (!silentBackground && orchestrationOutcome.translatedCount > 0) {
+                            val doneBanner = when {
+                                orchestrationOutcome.providerUsed == TranslationProvider.OPENAI_FALLBACK ->
+                                    "Using OpenAI fallback."
+                                isSameLanguage ->
+                                    "Enhanced ${orchestrationOutcome.translatedCount} SDH cues & speakers ($targetLang)"
+                                else ->
+                                    "Translated & cached ${orchestrationOutcome.translatedCount} lines into $targetLang"
+                            }
+                            _uiState.update {
+                                it.copy(
+                                    translationProvider = orchestrationOutcome.providerUsed,
+                                    statusBanner = doneBanner,
+                                )
+                            }
                         }
                     }
-                    if (result.isFailure && TranslationAiService.isQuotaOrCreditExhaustedError(result.exceptionOrNull())) {
-                        quotaCircuitBreakerTripped = true
-                        val remaining = uncachedEvents.subList(chunkStartIdx, uncachedEvents.size)
-                        if (!isSameLanguage &&
-                            remaining.isNotEmpty() &&
+                    is SubtitleBatchExecutionOutcome.Paused -> {
+                        // When OpenAI fallback is intentionally OFF, try free local ML Kit offline pack if available
+                        if (!fallbackPolicy.openAiFallbackEnabled &&
+                            !isSameLanguage &&
                             onDeviceTranslator.canTranslateOffline(current.sourceLanguage, targetLang)
                         ) {
-                            val offlineFallback = onDeviceTranslator.translateEventsOffline(
-                                events = remaining,
-                                sourceLanguage = current.sourceLanguage,
-                                targetLanguage = targetLang,
-                            ).getOrNull().orEmpty()
+                            val stillPending = uncachedEvents.filter { it.id !in translatedById }
+                            val offlineFallback = if (stillPending.isNotEmpty()) {
+                                onDeviceTranslator.translateEventsOffline(
+                                    events = stillPending,
+                                    sourceLanguage = current.sourceLanguage,
+                                    targetLanguage = targetLang,
+                                ).getOrNull().orEmpty()
+                            } else emptyMap()
                             if (offlineFallback.isNotEmpty()) {
-                                remaining.forEach { evt ->
+                                stillPending.forEach { evt ->
                                     val tr = offlineFallback[evt.id]
                                     if (!tr.isNullOrBlank()) {
                                         inMemoryTranslationCache[ProjectStore.buildLineTranslationCacheKey(evt.sourceText, current.sourceLanguage, targetLang)] = tr
@@ -5719,120 +6644,36 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                                         } else null,
                                     )
                                 }
-                                break
-                            }
-                        }
-                        if (!silentBackground) {
-                            _uiState.update {
-                                it.copy(statusBanner = "Cloud credits depleted — keeping local captions & ML Kit mode.")
-                            }
-                        }
-                        break
-                    }
-                    val lines = result.getOrNull().orEmpty()
-                    val batchMap = mutableMapOf<String, AiTranslatedLine>()
-                    lines.forEach { line ->
-                        translatedById[line.id] = line
-                        cachedAiTurnHints[line.id] = line
-                        batchMap[line.id] = line
-                    }
-                    // Only mark an event analyzed when a non-blank translation actually succeeded so failed chunks remain retryable
-                    chunk.forEach { evt ->
-                        val trLine = batchMap[evt.id]
-                        if (trLine != null && trLine.naturalTranslation.isNotBlank()) {
-                            autoAnalyzedEventIds.add(evt.id)
-                            inMemoryTranslationCache[ProjectStore.buildLineTranslationCacheKey(evt.sourceText, current.sourceLanguage, targetLang)] =
-                                trLine.naturalTranslation
-                        }
-                    }
-                    offset = end
-
-                    val latestProj = _uiState.value.project
-                    if (latestProj.id != current.id || !latestProj.targetLanguage.equals(targetLang, ignoreCase = true)) break
-                    val dispatchedSrcById = chunk.associate { it.id to it.sourceText }
-
-                    if (batchMap.isNotEmpty()) {
-                        projectStore.saveTranslationCache(inMemoryTranslationCache)
-                        val updatedEvents = SubtitleParser.applyReadingPacingGuardrails(
-                            latestProj.dialogueEvents.map { evt ->
-                                val aiLine = batchMap[evt.id] ?: return@map evt
-                                val expectedSrc = dispatchedSrcById[evt.id]
-                                // Reject stale translation if source text was edited mid-request or user locked target
-                                if (expectedSrc != null && evt.sourceText != expectedSrc) return@map evt
-                                if (evt.lockedByUser && !evt.needsTranslation) return@map evt
-                                if (aiLine.naturalTranslation.isBlank()) {
-                                    return@map evt.copy(needsTranslation = true)
+                            } else {
+                                _uiState.update {
+                                    it.copy(
+                                        translationProvider = TranslationProvider.PAUSED,
+                                        openAiFallbackStatusMessage = orchestrationOutcome.message,
+                                        statusBanner = if (!silentBackground) orchestrationOutcome.message else it.statusBanner,
+                                    )
                                 }
-                                evt.copy(
-                                    translatedText = aiLine.naturalTranslation,
-                                    literalText = aiLine.literalTranslation,
-                                    romanization = aiLine.romanization,
-                                    dialogueType = if (evt.lockedByUser) evt.dialogueType else aiLine.dialogueTypeHint,
-                                    contextCueReason = aiLine.contextReason,
-                                    culturalNote = aiLine.culturalNote.ifBlank { evt.culturalNote },
-                                    needsTranslation = false,
-                                    stableCueKey = evt.stableCueKey.ifBlank { evt.id },
+                            }
+                        } else {
+                            _uiState.update {
+                                it.copy(
+                                    translationProvider = TranslationProvider.PAUSED,
+                                    openAiCapReached = orchestrationOutcome.capReached || it.openAiCapReached,
+                                    openAiFallbackStatusMessage = orchestrationOutcome.message,
+                                    statusBanner = orchestrationOutcome.message,
                                 )
                             }
-                        )
-                        val (updatedSpeakers, reAttributed) = attributionEngine.assignSpeakers(
-                            events = updatedEvents,
-                            shots = latestProj.shots,
-                            faceTracks = latestProj.faceTracks,
-                            existingSpeakers = latestProj.speakers,
-                            turnHints = cachedAiTurnHints,
-                            rememberedCharacterColors = _uiState.value.characterColorMemory,
-                        )
-                        if (!silentBackground && !undoPushed) {
-                            pushUndoSnapshot()
-                            undoPushed = true
-                        }
-                        val isFinalChunk = offset >= uncachedEvents.size
-                        val nextProj = latestProj.copy(
-                            targetLanguage = targetLang,
-                            speakers = updatedSpeakers,
-                            dialogueEvents = reAttributed,
-                            glossary = mergedGlossary,
-                        )
-                        updateProject(
-                            nextProj,
-                            banner = if (silentBackground || !isFinalChunk) {
-                                null
-                            } else if (isSameLanguage) {
-                                "Enhanced ${translatedById.size} SDH cues & speakers ($targetLang)"
-                            } else {
-                                "Translated & cached ${translatedById.size} lines into $targetLang"
-                            },
-                        )
-                        persistYouTubeVideoCache(nextProj, _uiState.value.scoutedUpToMs)
-                    }
-
-                    if (!silentBackground) {
-                        val frac = 0.15f + 0.80f * (offset.toFloat() / uncachedEvents.size.coerceAtLeast(1))
-                        _uiState.update { cur ->
-                            cur.copy(
-                                analysisStatus = AnalysisStatus.Processing(
-                                    phaseLabel = if (isSameLanguage) {
-                                        "Enhancing SDH cues ($offset/${uncachedEvents.size})..."
-                                    } else {
-                                        "Translating into $targetLang ($offset/${uncachedEvents.size})..."
-                                    },
-                                    progress = frac.coerceIn(0.15f, 0.95f),
-                                    analyzedUpToMs = current.videoSource.durationMs,
-                                    totalMs = current.videoSource.durationMs,
-                                ),
-                            )
                         }
                     }
-                }
-
-                if (translatedById.isEmpty() && !silentBackground && !quotaCircuitBreakerTripped) {
-                    _uiState.update {
-                        it.copy(
-                            isTranslatingAi = false,
-                            analysisStatus = AnalysisStatus.Ready,
-                            statusBanner = "Translation timed out or unavailable; keeping original text.",
-                        )
+                    is SubtitleBatchExecutionOutcome.FailedOrCancelled -> {
+                        if (orchestrationOutcome.translatedCount == 0 && !silentBackground && completedCount == 0) {
+                            _uiState.update {
+                                it.copy(
+                                    isTranslatingAi = false,
+                                    analysisStatus = AnalysisStatus.Ready,
+                                    statusBanner = orchestrationOutcome.message,
+                                )
+                            }
+                        }
                     }
                 }
             } catch (e: CancellationException) {
@@ -6622,6 +7463,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         changeoverPreListenJob?.cancel()
         lastScoutSeekSentAtMs = 0L
         lastScoutSeekTargetMs = -1L
+        lastStreamPlayDispatchedAtMs = 0L
         scoutCompletedExtents.clear()
         scoutAudioSliceTimestamps.clear()
         capturedYouTubeTimedTextKeys.clear()
@@ -6640,6 +7482,8 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         if (project.videoSource.kind == VideoSourceKind.LOCAL_MP4) {
             exoPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(project.videoSource.uriString)))
             exoPlayer.prepare()
+            exoPlayer.playbackParameters = PlaybackParameters(_uiState.value.playbackSpeed)
+            exoPlayer.volume = if (_uiState.value.isMuted) 0f else 1f
         } else {
             exoPlayer.stop()
             exoPlayer.clearMediaItems()
@@ -6812,13 +7656,14 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         }
         recomputeBalloons()
 
+        val resumeYoutubeVideoId = cleanedProject.videoSource.youtubeVideoId
         val shouldResumeYouTubeAcquisition = cleanedProject.videoSource.kind == VideoSourceKind.YOUTUBE_COMPLIANT &&
-            !cleanedProject.videoSource.youtubeVideoId.isNullOrBlank() &&
+            !resumeYoutubeVideoId.isNullOrBlank() &&
             (!hasRealSubs || needsResumeCoverage)
-        if (shouldResumeYouTubeAcquisition) {
+        if (shouldResumeYouTubeAcquisition && !resumeYoutubeVideoId.isNullOrBlank()) {
             runYouTubeScoutTranscriptPipeline(
                 projectId = cleanedProject.id,
-                videoId = cleanedProject.videoSource.youtubeVideoId!!,
+                videoId = resumeYoutubeVideoId,
                 skipTierOneCaptions = hasRealSubs && cleanedProject.subtitleSource == SubtitleSourceKind.AI_DRAFT,
             )
         }
@@ -7230,63 +8075,90 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                     val enrichedExisting = existingInWindow.map { evt ->
                         evt.copy(audioFeatures = audioFeat[evt.id] ?: evt.audioFeatures)
                     }
-                    if (allowCloudScout && !isSameResolvedLanguage(
+                    val fallbackPolicy = currentFallbackPolicy()
+                    val allowOpenAiFallback = quotaMode != QuotaSaverMode.ZERO_CLOUD &&
+                        fallbackPolicy.openAiFallbackEnabled &&
+                        openAiFallbackClient.isFallbackTargetAvailable(fallbackPolicy.backendUrl)
+                    if ((allowCloudScout || allowOpenAiFallback) && !isSameResolvedLanguage(
                             sourceLanguage = sourceLanguage,
                             targetLanguage = targetLanguage,
                             sampleTexts = enrichedExisting.map { it.sourceText },
                         )
                     ) {
-                        var trRes = scoutHeartbeatService.executeWithBackoffRetry(
-                            modelName = activeTier.modelId ?: "gemini-3.5-flash-lite",
-                            maxRetries = 2,
-                            shouldContinue = {
-                                canInvokeCloudAi(winRequestCtx, nextWin.startMs, nextWin.endMs, enforceBoundary = true)
+                        val trById = mutableMapOf<String, AiTranslatedLine>()
+                        val orchOutcome = subtitleFallbackOrchestrator.translateSubtitleBatches(
+                            events = enrichedExisting,
+                            sourceLanguage = sourceLanguage,
+                            targetLanguage = targetLanguage,
+                            glossary = mergedGlossary,
+                            policy = fallbackPolicy,
+                            initialBatchSize = 12,
+                            startPreferLite = activeTier.preferLite || quotaCircuitBreakerTripped,
+                            canContinue = {
+                                isRequestContextCurrent(winRequestCtx) && _uiState.value.quotaSaverMode != QuotaSaverMode.ZERO_CLOUD
                             },
-                        ) {
-                            translationAiService.translateBatch(
-                                events = enrichedExisting,
-                                sourceLanguage = sourceLanguage,
-                                targetLanguage = targetLanguage,
-                                speakers = latestAfterDecode.speakers,
-                                glossary = mergedGlossary,
-                                preferLiteModel = activeTier.preferLite,
-                            )
-                        }
+                            onProviderUpdate = { provider, msg ->
+                                _uiState.update { cur ->
+                                    cur.copy(
+                                        translationProvider = provider,
+                                        openAiFallbackStatusMessage = msg ?: cur.openAiFallbackStatusMessage,
+                                        statusBanner = if (provider == TranslationProvider.OPENAI_FALLBACK) {
+                                            "Using OpenAI fallback."
+                                        } else {
+                                            msg ?: cur.statusBanner
+                                        },
+                                    )
+                                }
+                            },
+                            onGeminiQuotaExhausted = {
+                                quotaCircuitBreakerTripped = true
+                                downgradedToLiteForStream = true
+                                coverageLedger.recordQuotaFallbackTransition()
+                            },
+                            geminiTranslateBatch = { chunk, prior, useLite ->
+                                if (quotaCircuitBreakerTripped) {
+                                    Result.failure(IllegalStateException("429 RESOURCE_EXHAUSTED Gemini quota exhausted"))
+                                } else {
+                                    scoutHeartbeatService.executeWithBackoffRetry(
+                                        modelName = if (useLite) "gemini-3.5-flash-lite" else (activeTier.modelId ?: "gemini-3.8-flash"),
+                                        maxRetries = 2,
+                                        shouldContinue = {
+                                            canInvokeCloudAi(winRequestCtx, nextWin.startMs, nextWin.endMs, enforceBoundary = true)
+                                        },
+                                    ) {
+                                        translationAiService.translateBatch(
+                                            events = chunk,
+                                            sourceLanguage = sourceLanguage,
+                                            targetLanguage = targetLanguage,
+                                            speakers = latestAfterDecode.speakers,
+                                            glossary = mergedGlossary,
+                                            priorContextLines = prior,
+                                            preferLiteModel = useLite,
+                                        )
+                                    }
+                                }
+                            },
+                            onBatchTranslated = { _, lines, provider ->
+                                lines.forEach { tr ->
+                                    trById[tr.id] = tr
+                                    if (provider == TranslationProvider.GEMINI) {
+                                        hintMap[tr.id] = tr
+                                    }
+                                }
+                            },
+                        )
+                        orchOutcome.spendSnapshot?.let(::applyBackendStatusSnapshot)
                         if (!isRequestContextCurrent(winRequestCtx)) continue
-                        if (trRes.isFailure &&
-                            trRes.exceptionOrNull() !is ScoutHeartbeatService.ScoutExecutionGatedException &&
-                            TranslationAiService.isQuotaOrCreditExhaustedError(trRes.exceptionOrNull()) &&
-                            activeTier == ScoutExecutionTier.BEST_AI
-                        ) {
-                            activeTier = ScoutExecutionTier.LITE_AI
-                            downgradedToLiteForStream = true
-                            coverageLedger.recordQuotaFallbackTransition()
-                            trRes = scoutHeartbeatService.executeWithBackoffRetry(
-                                modelName = activeTier.modelId ?: "gemini-3.5-flash-lite",
-                                maxRetries = 2,
-                                shouldContinue = {
-                                    canInvokeCloudAi(winRequestCtx, nextWin.startMs, nextWin.endMs, enforceBoundary = true)
-                                },
-                            ) {
-                                translationAiService.translateBatch(
-                                    events = enrichedExisting,
-                                    sourceLanguage = sourceLanguage,
-                                    targetLanguage = targetLanguage,
-                                    speakers = latestAfterDecode.speakers,
-                                    glossary = mergedGlossary,
-                                    preferLiteModel = true,
+                        if (orchOutcome is SubtitleBatchExecutionOutcome.Paused) {
+                            _uiState.update { cur ->
+                                cur.copy(
+                                    translationProvider = TranslationProvider.PAUSED,
+                                    openAiCapReached = orchOutcome.capReached || cur.openAiCapReached,
+                                    openAiFallbackStatusMessage = orchOutcome.message,
+                                    statusBanner = orchOutcome.message,
                                 )
                             }
-                            if (!isRequestContextCurrent(winRequestCtx)) continue
                         }
-                        val trErr = trRes.exceptionOrNull()
-                        if (trRes.isFailure && trErr !is ScoutHeartbeatService.ScoutExecutionGatedException &&
-                            TranslationAiService.isQuotaOrCreditExhaustedError(trErr)
-                        ) {
-                            quotaCircuitBreakerTripped = true
-                        }
-                        val trById = trRes.getOrNull().orEmpty().associateBy { it.id }
-                        trById.forEach { (k, v) -> hintMap[k] = v }
                         SubtitleParser.applyReadingPacingGuardrails(
                             enrichedExisting.map { evt ->
                                 val tr = trById[evt.id] ?: return@map evt
@@ -7297,6 +8169,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                                     dialogueType = if (evt.lockedByUser) evt.dialogueType else tr.dialogueTypeHint,
                                     contextCueReason = tr.contextReason,
                                     culturalNote = tr.culturalNote.ifBlank { evt.culturalNote },
+                                    needsTranslation = false,
                                 )
                             }
                         )
@@ -7630,7 +8503,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                     horizonMs = cueDur,
                     coverageIntervals = emptyList(),
                 )
-            } else if (cacheHasUsableState && cachedTranscript != null) {
+            } else if (cachedTranscript != null && cacheHasUsableState) {
                 val dur = maxOf(
                     cachedTranscript.durationMs,
                     cachedTranscript.dialogueEvents.maxOfOrNull { it.endTimeMs } ?: 0L,
@@ -10259,12 +11132,10 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                     }
                     val currentProj = _uiState.value.project
                     val detailed = aiResult.getOrNull()
-                    val isUsableOutcome = detailed != null && (
-                        detailed.outcome == TranscriptionOutcome.DIALOGUE_DETECTED ||
-                            detailed.outcome == TranscriptionOutcome.VERIFIED_SILENCE ||
-                            detailed.outcome == TranscriptionOutcome.PARTIAL_SUCCESS
-                        )
-                    if (isUsableOutcome && detailed != null) {
+                    val isUsableOutcome = detailed?.outcome == TranscriptionOutcome.DIALOGUE_DETECTED ||
+                        detailed?.outcome == TranscriptionOutcome.VERIFIED_SILENCE ||
+                        detailed?.outcome == TranscriptionOutcome.PARTIAL_SUCCESS
+                    if (detailed != null && isUsableOutcome) {
                         val candidateEvents = detailed.cues.map { cue ->
                             DialogueEvent(
                                 id = SubtitleParser.newEventId(),
@@ -10468,6 +11339,11 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     override fun onCleared() {
         super.onCleared()
         scoutHeartbeatService.stopMonitoring()
+        audioBridgeTelemetryJob?.cancel()
+        audioBridgeSliceJob?.cancel()
+        if (PlaybackAudioCaptureCoordinator.state.value.isCaptureActive) {
+            PlaybackAudioCaptureCoordinator.requestStop(appContext)
+        }
         tickerJob?.cancel()
         analysisJob?.cancel()
         aiTranslationJob?.cancel()
@@ -10500,432 +11376,3 @@ private data class PendingWebTimedText(
     val cookies: String?,
     val userAgent: String?,
 )
-
-/**
- * Reconciles a chunk's local A..L speaker slot labels against the live project roster BEFORE merging
- * cast updates or creating turnHints so concurrent workers or window-local slot renumbering never map
- * cues or names onto the wrong person's slot.
- */
-internal fun reconcileWindowOutcomeSpeakersAndCues(
-    existingSpeakers: List<Speaker>,
-    cues: List<AiTranscribedCue>,
-    speakerUpdates: List<AiCastSlotAssignment>,
-): Triple<List<AiTranscribedCue>, List<AiCastSlotAssignment>, Map<String, String>> {
-    val validSlots = listOf("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L")
-    if (speakerUpdates.isEmpty()) {
-        return Triple(cues, speakerUpdates, emptyMap())
-    }
-
-    fun normalizeNameForMatch(raw: String): String =
-        raw.trim().lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), "")
-
-    fun isGenericSpeakerName(raw: String): Boolean {
-        val t = raw.trim().lowercase()
-        return t.isBlank() ||
-            t.matches(Regex("^(speaker|host|guest|panelist|narrator|person)\\s*[a-z0-9]*$"))
-    }
-
-    fun namesMatch(incomingRaw: String, existing: Speaker): Boolean {
-        if (isGenericSpeakerName(incomingRaw)) return false
-        val inNorm = normalizeNameForMatch(incomingRaw)
-        if (inNorm.length < 3) return false
-        val candidates = (listOf(existing.displayName) + existing.previousNames)
-            .filter { !isGenericSpeakerName(it) }
-            .map { normalizeNameForMatch(it) }
-        return candidates.any { exNorm ->
-            exNorm == inNorm ||
-                (exNorm.length >= 5 && inNorm.length >= 5 && (exNorm.contains(inNorm) || inNorm.contains(exNorm)))
-        }
-    }
-
-    fun slotIsOccupied(spk: Speaker?): Boolean {
-        if (spk == null) return false
-        return spk.isLocked ||
-            spk.isConfirmedCharacter ||
-            spk.hasDistinctCharacterName ||
-            spk.visualVoiceNotes.isNotBlank()
-    }
-
-    val existingBySlot = validSlots.associateWith { slot ->
-        val idx = slot.first() - 'A'
-        existingSpeakers.getOrNull(idx)
-    }
-
-    val slotRemap = mutableMapOf<String, String>()
-    val claimedTargetSlots = mutableSetOf<String>()
-    val pendingAssignments = mutableListOf<AiCastSlotAssignment>()
-
-    // Pass 1: Lock exact or near-exact character name matches onto their established project slot
-    for (assignment in speakerUpdates) {
-        val localSlot = assignment.slot.trim().uppercase()
-        if (localSlot !in validSlots) continue
-
-        // Prefer matching existing slot at same letter first if names match, else scan roster
-        val sameSlotExisting = existingBySlot[localSlot]
-        val matchedSlot = if (sameSlotExisting != null && namesMatch(assignment.displayName, sameSlotExisting)) {
-            localSlot
-        } else {
-            validSlots.firstOrNull { candidateSlot ->
-                candidateSlot !in claimedTargetSlots &&
-                    existingBySlot[candidateSlot]?.let { namesMatch(assignment.displayName, it) } == true
-            }
-        }
-
-        if (matchedSlot != null && matchedSlot !in claimedTargetSlots) {
-            slotRemap[localSlot] = matchedSlot
-            claimedTargetSlots.add(matchedSlot)
-        } else {
-            pendingAssignments.add(assignment)
-        }
-    }
-
-    // Pass 2: Place remaining new/unnamed assignments, relocating away from occupied non-matching slots
-    for (assignment in pendingAssignments) {
-        val localSlot = assignment.slot.trim().uppercase()
-        if (localSlot in slotRemap) continue
-
-        val existingAtLocal = existingBySlot[localSlot]
-        val localHasDifferentDistinctSpeaker = existingAtLocal != null && (
-            existingAtLocal.isLocked ||
-                existingAtLocal.isConfirmedCharacter ||
-                existingAtLocal.hasDistinctCharacterName ||
-                (existingAtLocal.visualVoiceNotes.isNotBlank() &&
-                    assignment.visualVoiceNotes.isNotBlank() &&
-                    !existingAtLocal.visualVoiceNotes.equals(assignment.visualVoiceNotes.trim(), ignoreCase = true))
-            )
-
-        val targetSlot = if (localSlot !in claimedTargetSlots && !localHasDifferentDistinctSpeaker) {
-            localSlot
-        } else {
-            validSlots.firstOrNull { cand ->
-                cand !in claimedTargetSlots && !slotIsOccupied(existingBySlot[cand])
-            } ?: validSlots.firstOrNull { cand ->
-                cand !in claimedTargetSlots && existingBySlot[cand]?.isLocked != true
-            } ?: localSlot
-        }
-        slotRemap[localSlot] = targetSlot
-        claimedTargetSlots.add(targetSlot)
-    }
-
-    val remappedUpdates = speakerUpdates
-        .mapNotNull { assignment ->
-            val localSlot = assignment.slot.trim().uppercase()
-            val mapped = slotRemap[localSlot] ?: localSlot
-            if (mapped !in validSlots) null else assignment.copy(slot = mapped)
-        }
-        .groupBy { it.slot }
-        .values
-        .map { group ->
-            group.maxByOrNull { item ->
-                (if (item.isVisuallyConfirmed) 4 else 0) +
-                    (if (!item.isRolePlaceholder) 2 else 0) +
-                    if (item.displayName.isNotBlank()) 1 else 0
-            } ?: group.first()
-        }
-
-    val remappedCues = cues.map { cue ->
-        val rawSlot = cue.suggestedSpeakerSlot.trim().uppercase()
-        val mapped = slotRemap[rawSlot] ?: rawSlot
-        if (mapped == cue.suggestedSpeakerSlot) cue else cue.copy(suggestedSpeakerSlot = mapped)
-    }
-
-    return Triple(remappedCues, remappedUpdates, slotRemap.toMap())
-}
-
-internal fun mergeCastSlotAssignments(
-    project: DialogueLensProject,
-    assignments: List<AiCastSlotAssignment>,
-    rememberedColors: Map<String, Int>,
-    reconcileColors: (List<Speaker>, List<DialogueEvent>, Map<String, Int>) -> Pair<List<Speaker>, Map<String, Int>> =
-        { spks, _, mem -> spks to mem },
-    summary: String = "",
-    groundingQueries: List<String> = emptyList(),
-    groundingSources: List<String> = emptyList(),
-    discoveryTimestampMs: Long? = null,
-): Pair<DialogueLensProject, Map<String, Int>> {
-    val workingSpeakers = project.speakers.toMutableList()
-    val newlyConfirmedSpeakerNames = mutableMapOf<String, String>()
-
-    assignments.forEach { assignment ->
-        val slotChar = assignment.slot.trim().uppercase().firstOrNull()
-        val slotIdx = if (slotChar != null && slotChar in 'A'..'L') (slotChar - 'A') else -1
-        if (slotIdx !in 0..11) return@forEach
-        if (assignment.displayName.isBlank() && assignment.visualVoiceNotes.isBlank()) return@forEach
-
-        while (workingSpeakers.size <= slotIdx) {
-            val nextIdx = workingSpeakers.size
-            val letter = ('A' + nextIdx)
-            workingSpeakers.add(
-                Speaker(
-                    id = "spk_${letter.lowercaseChar()}",
-                    defaultLabel = "Speaker $letter",
-                    accentIndex = nextIdx % SpeakerColorOrder.PALETTE_SIZE,
-                    firstAppearedMs = discoveryTimestampMs,
-                    isIdentityConfirmed = false,
-                )
-            )
-        }
-
-        val existing = workingSpeakers[slotIdx]
-        if (existing.isLocked) return@forEach
-
-        val normalizedRaw = assignment.displayName.trim().replace(Regex("\\s+"), " ")
-        val cleanedNewName = if (normalizedRaw.length <= 26) {
-            normalizedRaw
-        } else {
-            val slice = normalizedRaw.take(26)
-            val spaceIdx = slice.lastIndexOf(' ')
-            if (spaceIdx >= 8) slice.substring(0, spaceIdx).trimEnd(',', '-', ':', '/') else slice.trim()
-        }
-        val mergedNotes = buildString {
-            val incomingNotes = assignment.visualVoiceNotes.trim()
-            if (incomingNotes.isNotBlank()) {
-                append(incomingNotes)
-            } else if (!assignment.isVisuallyConfirmed &&
-                cleanedNewName.isNotBlank() &&
-                !cleanedNewName.matches(Regex("^Speaker\\s+[A-Z0-9]+$", RegexOption.IGNORE_CASE))
-            ) {
-                append(cleanedNewName)
-            } else if (existing.visualVoiceNotes.isNotBlank()) {
-                append(existing.visualVoiceNotes)
-            }
-        }
-        val mergedReason = assignment.rationale.trim().ifBlank { existing.discoveryReason }
-        val mergedFirstSeen = existing.firstAppearedMs ?: discoveryTimestampMs
-
-        if (!assignment.isVisuallyConfirmed) {
-            // Strict visual confirmation gate: keep unconfirmed speakers dotted gray (no premature name)
-            // while storing rich visual/voice clues so later Scout windows can recognize and confirm them!
-            if (!existing.isConfirmedCharacter) {
-                workingSpeakers[slotIdx] = existing.copy(
-                    isIdentityConfirmed = false,
-                    isRolePlaceholder = true,
-                    firstAppearedMs = mergedFirstSeen,
-                    visualVoiceNotes = mergedNotes.ifBlank { existing.visualVoiceNotes },
-                    discoveryReason = mergedReason,
-                )
-            } else if (mergedNotes != existing.visualVoiceNotes ||
-                mergedReason != existing.discoveryReason ||
-                mergedFirstSeen != existing.firstAppearedMs
-            ) {
-                workingSpeakers[slotIdx] = existing.copy(
-                    firstAppearedMs = mergedFirstSeen,
-                    visualVoiceNotes = mergedNotes.ifBlank { existing.visualVoiceNotes },
-                    discoveryReason = mergedReason,
-                )
-            }
-            return@forEach
-        }
-
-        if (cleanedNewName.isBlank()) return@forEach
-
-        val shouldApplyName = !existing.isConfirmedCharacter ||
-            !existing.hasDistinctCharacterName ||
-            (existing.isRolePlaceholder && !assignment.isRolePlaceholder)
-
-        if (shouldApplyName && (!existing.displayName.equals(cleanedNewName, ignoreCase = true) || !existing.isIdentityConfirmed)) {
-            val priorHistory = if (existing.hasDistinctCharacterName &&
-                existing.displayName.isNotBlank() &&
-                !existing.displayName.equals(cleanedNewName, ignoreCase = true)
-            ) {
-                (existing.previousNames + existing.displayName).distinct().takeLast(4)
-            } else {
-                existing.previousNames
-            }
-            workingSpeakers[slotIdx] = existing.copy(
-                customName = cleanedNewName,
-                isRolePlaceholder = assignment.isRolePlaceholder,
-                isIdentityConfirmed = true,
-                firstAppearedMs = mergedFirstSeen,
-                visualVoiceNotes = mergedNotes.ifBlank { existing.visualVoiceNotes },
-                previousNames = priorHistory,
-                discoveryReason = mergedReason,
-            )
-            newlyConfirmedSpeakerNames[existing.id] = cleanedNewName
-        } else if (mergedNotes != existing.visualVoiceNotes ||
-            mergedReason != existing.discoveryReason ||
-            mergedFirstSeen != existing.firstAppearedMs
-        ) {
-            workingSpeakers[slotIdx] = existing.copy(
-                firstAppearedMs = mergedFirstSeen,
-                visualVoiceNotes = mergedNotes.ifBlank { existing.visualVoiceNotes },
-                discoveryReason = mergedReason,
-            )
-        }
-    }
-
-    // Retroactively update ALL existing user video cues for every speaker that just became visually confirmed
-    val retroactivelyUpdatedEvents = if (newlyConfirmedSpeakerNames.isEmpty()) {
-        project.dialogueEvents
-    } else {
-        project.dialogueEvents.map { evt ->
-            val confirmedName = evt.speakerId?.let { newlyConfirmedSpeakerNames[it] }
-            if (confirmedName != null && !evt.lockedByUser) {
-                val upgradedPlacement = when {
-                    evt.dialogueType != DialogueType.SPOKEN -> PlacementMode.EDGE_DOCKED
-                    evt.anchorPosition != null || evt.faceTrackId != null -> PlacementMode.AUTO
-                    else -> evt.placementMode
-                }
-                val nextSummary = if (evt.attributionSummary.contains(confirmedName, ignoreCase = true)) {
-                    evt.attributionSummary
-                } else {
-                    "Confirmed: $confirmedName"
-                }
-                evt.copy(
-                    speakerConfidence = maxOf(evt.speakerConfidence, 0.90f),
-                    placementMode = upgradedPlacement,
-                    attributionSummary = nextSummary,
-                )
-            } else {
-                evt
-            }
-        }
-    }
-
-    val (reconciledSpeakers, updatedMemory) = reconcileColors(
-        workingSpeakers,
-        retroactivelyUpdatedEvents,
-        rememberedColors,
-    )
-    val mergedSummary = summary.ifBlank { project.castDiscoverySummary }
-    val mergedQueries = (project.groundingQueries + groundingQueries).distinct()
-    val mergedSources = (project.groundingSources + groundingSources).distinct().take(6)
-
-    return project.copy(
-        speakers = reconciledSpeakers,
-        dialogueEvents = retroactivelyUpdatedEvents,
-        castDiscoverySummary = mergedSummary,
-        groundingQueries = mergedQueries,
-        groundingSources = mergedSources,
-    ) to updatedMemory
-}
-
-/**
- * Maps generic off-screen cutaway cues (OFF_SCREEN_BEHIND) onto a speaker's remembered left or right
- * studio edge whenever their preferredScreenSideX is established, and clears stale on-screen anchors
- * on off-screen cues so bubbles never attach a false pointer tail to a silent reaction shot.
- */
-internal fun applyCutawayOffScreenSideMemory(
-    events: List<DialogueEvent>,
-    speakers: List<Speaker>,
-    sceneBoundaryMs: List<Long> = emptyList(),
-): List<DialogueEvent> {
-    if (events.isEmpty()) return events
-    val sortedBoundaries = sceneBoundaryMs.filter { it > 0L }.sorted()
-    fun sceneKeyFor(event: DialogueEvent): String {
-        val chapterBucket = sortedBoundaries.count { event.startTimeMs >= it }
-        return "${event.shotId}:$chapterBucket"
-    }
-
-    val speakerById = speakers.associateBy { it.id }
-    val spokenAvgSideBySceneAndSpeaker = events
-        .filter { it.dialogueType == DialogueType.SPOKEN && it.speakerId != null && it.anchorPosition != null }
-        .groupBy { sceneKeyFor(it) to it.speakerId!! }
-        .mapValues { (_, list) -> list.mapNotNull { it.anchorPosition?.x }.average().toFloat() }
-    val allowGlobalFallback = sortedBoundaries.isEmpty()
-
-    return events.map { evt ->
-        val isOffScreen = evt.dialogueType == DialogueType.OFF_SCREEN_LEFT ||
-            evt.dialogueType == DialogueType.OFF_SCREEN_RIGHT ||
-            evt.dialogueType == DialogueType.OFF_SCREEN_BEHIND
-        if (!isOffScreen) return@map evt
-
-        val resolvedType = if (evt.dialogueType == DialogueType.OFF_SCREEN_BEHIND && evt.speakerId != null) {
-            val sceneSideX = spokenAvgSideBySceneAndSpeaker[sceneKeyFor(evt) to evt.speakerId]
-            val sideX = sceneSideX ?: if (allowGlobalFallback) speakerById[evt.speakerId]?.preferredScreenSideX else null
-            when {
-                sideX != null && sideX < 0.45f -> DialogueType.OFF_SCREEN_LEFT
-                sideX != null && sideX > 0.55f -> DialogueType.OFF_SCREEN_RIGHT
-                else -> evt.dialogueType
-            }
-        } else {
-            evt.dialogueType
-        }
-        val nextPlacement = if (evt.placementMode == PlacementMode.MANUAL_OVERRIDE) {
-            evt.placementMode
-        } else {
-            PlacementMode.EDGE_DOCKED
-        }
-        if (resolvedType != evt.dialogueType || evt.anchorPosition != null || evt.placementMode != nextPlacement) {
-            evt.copy(
-                dialogueType = resolvedType,
-                anchorPosition = if (nextPlacement == PlacementMode.MANUAL_OVERRIDE) evt.anchorPosition else null,
-                placementMode = nextPlacement,
-            )
-        } else {
-            evt
-        }
-    }
-}
-
-internal fun extractFirstHttpUrl(rawText: String): String? {
-    val match = Regex("""https?://[^\s<>"{}|\\^`\[\]]+""", RegexOption.IGNORE_CASE).find(rawText)
-    return match?.value?.trimEnd('.', ',', ';', ')', ']')
-}
-
-private data class CapturedWebTrackCuePayload(
-    val startMs: Long = 0L,
-    val endMs: Long = 2000L,
-    val text: String = "",
-)
-
-private val webTrackMoshi: Moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
-private val webTrackListType = Types.newParameterizedType(List::class.java, CapturedWebTrackCuePayload::class.java)
-private val webTrackAdapter = webTrackMoshi.adapter<List<CapturedWebTrackCuePayload>>(webTrackListType)
-
-internal fun parseCapturedWebTrackJson(
-    rawJson: String,
-    shotId: String = "shot_1",
-    sourceLanguage: String = "English",
-    targetLanguage: String = "English",
-): List<DialogueEvent> {
-    if (rawJson.length > 1_000_000) return emptyList()
-    val parsed = runCatching {
-        webTrackAdapter.fromJson(rawJson)
-    }.getOrNull() ?: return emptyList()
-
-    val srcNorm = Scout2IndependentReviewer.normalizeLanguageTag(sourceLanguage)
-    val tgtNorm = Scout2IndependentReviewer.normalizeLanguageTag(targetLanguage)
-    val maxDurationCapMs = 86_400_000L
-    val events = parsed.take(2_500).mapNotNull { item ->
-        val cleanedText = item.text
-            .replace(Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]"), "")
-            .trim()
-        if (cleanedText.isEmpty() || cleanedText.length > 1_000) return@mapNotNull null
-        val startMs = item.startMs.coerceIn(0L, maxDurationCapMs)
-        val endMs = item.endMs.coerceIn(startMs + 350L, minOf(maxDurationCapMs + 60_000L, startMs + 60_000L))
-        val inferredType = if (
-            cleanedText.startsWith("[") || cleanedText.startsWith("(") || cleanedText.contains("♪") || cleanedText.contains("♫")
-        ) {
-            DialogueType.SOUND_DESCRIPTION
-        } else {
-            DialogueType.SPOKEN
-        }
-        val detectedScript = Scout2IndependentReviewer.detectDominantScriptLanguage(cleanedText)
-        val needsTranslation = tgtNorm.isNotBlank() && tgtNorm != "auto" && when {
-            srcNorm.isNotBlank() && srcNorm != "auto" -> srcNorm != tgtNorm || (detectedScript.isNotBlank() && detectedScript != tgtNorm)
-            detectedScript.isNotBlank() -> detectedScript != tgtNorm
-            else -> true
-        }
-        DialogueEvent(
-            id = SubtitleParser.newEventId(),
-            startTimeMs = startMs,
-            endTimeMs = endMs,
-            sourceText = cleanedText,
-            translatedText = if (needsTranslation) "" else cleanedText,
-            speakerId = null,
-            speakerConfidence = 0.45f,
-            faceTrackId = null,
-            faceConfidence = 0f,
-            shotId = shotId,
-            dialogueType = inferredType,
-            placementMode = if (inferredType == DialogueType.SPOKEN) {
-                PlacementMode.NEUTRAL_FALLBACK
-            } else {
-                PlacementMode.EDGE_DOCKED
-            },
-            needsTranslation = needsTranslation,
-        )
-    }
-    return SubtitleParser.applyReadingPacingGuardrails(events)
-}

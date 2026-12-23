@@ -257,6 +257,82 @@ class DialogueLensV2OverhaulTest {
         assertTrue(r.width > 0.1f && r.height > 0.04f)
     }
 
+    @Test
+    fun moderateTalkingHeadJitterCausesZeroBodyRelocationsAtDefaultCalmSensitivity() {
+        val engine = BalloonLayoutEngine()
+        val project = sampleProject()
+        val initial = LiveFaceObservation(
+            trackingId = 1,
+            boundingBox = NormalizedRect(0.24f, 0.26f, 0.42f, 0.56f),
+            mouthPoint = NormalizedPoint(0.33f, 0.46f),
+            headYawDeg = 0f,
+            capturedAtMs = 2_000L,
+        )
+        val first = engine.computeLayout(project, currentMs = 2_000L, liveFaces = listOf(initial), hasLiveVisionSignal = true)
+        assertEquals(1, first.size)
+        val firstRect = first.first().rect
+
+        // Simulate realistic 1.8% face bounding-box oscillation while speaking
+        val nodOffsets = listOf(0.016f, -0.014f, 0.018f, -0.012f, 0.015f)
+        nodOffsets.forEachIndexed { idx, dx ->
+            val obs = LiveFaceObservation(
+                trackingId = 1,
+                boundingBox = NormalizedRect(0.24f + dx, 0.26f + (dx * 0.5f), 0.42f + dx, 0.56f + (dx * 0.5f)),
+                mouthPoint = NormalizedPoint(0.33f + dx, 0.46f),
+                headYawDeg = dx * 200f,
+                capturedAtMs = 2_180L + idx * 180L,
+            )
+            val placed = engine.computeLayout(
+                project = project,
+                currentMs = 2_180L + idx * 180L,
+                liveFaces = listOf(obs),
+                hasLiveVisionSignal = true,
+            )
+            assertEquals(1, placed.size)
+            assertEquals(firstRect.centerX, placed.first().rect.centerX, 0.002f)
+            assertEquals(firstRect.centerY, placed.first().rect.centerY, 0.002f)
+        }
+        assertEquals(0, engine.stabilityDiagnostics.snapshot().totalRelocations)
+    }
+
+    @Test
+    fun renderTimeSuppressesDuplicateSimultaneousSameSpeakerBubbleWhilePreservingTwoSpeakers() {
+        val engine = BalloonLayoutEngine()
+        val sameSpeakerA = testEvent(
+            id = "layla_1",
+            startTimeMs = 1_500L,
+            endTimeMs = 5_000L,
+            text = "So indeed, if you can speak natural Japanese,",
+            speakerId = "spk_a",
+            speakerConfidence = 0.90f,
+        )
+        val sameSpeakerDup = testEvent(
+            id = "layla_2",
+            startTimeMs = 1_650L,
+            endTimeMs = 5_200L,
+            text = "So, yeah, it's definitely true that...",
+            speakerId = "spk_a",
+            speakerConfidence = 0.85f,
+        )
+        val otherSpeaker = testEvent(
+            id = "other_b",
+            startTimeMs = 1_700L,
+            endTimeMs = 5_100L,
+            text = "Totally agree with that.",
+            speakerId = "spk_b",
+            speakerConfidence = 0.92f,
+        )
+
+        val dedupedProject = sampleProject(events = listOf(sameSpeakerA, sameSpeakerDup))
+        val singleSpeakerPlaced = engine.computeLayout(dedupedProject, currentMs = 2_500L)
+        assertEquals("Same speaker duplicate simultaneous cue must render only 1 bubble", 1, singleSpeakerPlaced.size)
+        assertEquals("layla_1", singleSpeakerPlaced.first().event.id)
+
+        val multiSpeakerProject = sampleProject(events = listOf(sameSpeakerA, sameSpeakerDup, otherSpeaker))
+        val multiPlaced = engine.computeLayout(multiSpeakerProject, currentMs = 2_500L)
+        assertEquals("Distinct second speaker must still render alongside first speaker", 2, multiPlaced.size)
+    }
+
     // =========================================================================
     // PART II — Authoritative 12-State Playback Readiness & Adaptive Buffering
     // =========================================================================

@@ -12,6 +12,7 @@ import com.example.domain.analysis.LookaheadWindowPlanner
 import com.example.domain.analysis.TranscriptionOutcome
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.FinishReason
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.content
@@ -20,10 +21,21 @@ import com.squareup.moshi.Moshi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
+import org.json.JSONException
 import org.json.JSONObject
 import kotlin.math.roundToInt
 
 private const val TAG = "TranslationAiService"
+
+/**
+ * Raised when a single Gemini response hits its output token ceiling (FinishReason.MAX_TOKENS
+ * or truncated JSON output). Callers split the input batch into smaller chunks and retry on
+ * Gemini rather than treating this as quota exhaustion or switching providers.
+ */
+class OutputLimitTruncatedException(
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
 
 data class AiTranslatedLine(
     val id: String,
@@ -97,6 +109,7 @@ data class AiAudioTranscriptionResult(
     val noSpeechConfirmed: Boolean = false,
     val invalidCueCount: Int = 0,
     val diagnosticNote: String = "",
+    val modelUsed: String = "",
 )
 
 class TranslationAiService {
@@ -303,6 +316,7 @@ class TranslationAiService {
                 responseMimeType = "application/json"
                 responseSchema = audioTranscriptionSchema
                 temperature = 0.2f
+                maxOutputTokens = 2048
             }
         )
     }
@@ -314,6 +328,7 @@ class TranslationAiService {
                 responseMimeType = "application/json"
                 responseSchema = audioTranscriptionSchema
                 temperature = 0.2f
+                maxOutputTokens = 2048
             }
         )
     }
@@ -803,6 +818,7 @@ class TranslationAiService {
         audioMimeType: String = "audio/wav",
         preferLiteModel: Boolean = true,
         chunkDurationMs: Long = 0L,
+        priorContextLines: List<String> = emptyList(),
     ): Result<AiAudioTranscriptionResult> {
         if (wavBytes.isEmpty()) {
             return Result.success(
@@ -820,6 +836,13 @@ class TranslationAiService {
                 }
             } else ""
 
+            val continuityBlock = if (priorContextLines.isNotEmpty()) {
+                buildString {
+                    appendLine("Immediately preceding dialogue context (do NOT repeat these unless spoken again in this clip; use only for pronoun/speaker/name consistency):")
+                    priorContextLines.takeLast(4).forEach { line -> appendLine("  - $line") }
+                }
+            } else ""
+
             val isSameLanguageEnhancement = !sourceLanguage.equals("Auto-Detect", ignoreCase = true) &&
                 sourceLanguage.equals(targetLanguage, ignoreCase = true)
             val taskLine = if (isSameLanguageEnhancement) {
@@ -832,6 +855,7 @@ class TranslationAiService {
                 Source language hint: $sourceLanguage
                 Target output language: $targetLanguage
                 $glossaryBlock
+                $continuityBlock
                 Rules:
                 - Segment into crisp 1-2 line subtitle cues with accurate startOffsetSec and endOffsetSec relative to start of this audio chunk (0.0s).
                 - Keep naturalTranslation concise and evocative for Deaf/hard-of-hearing cinema viewers reading inside spatial speech balloons.
@@ -847,9 +871,26 @@ class TranslationAiService {
                 text(promptText)
             }
 
-            val activeAudioModel = if (preferLiteModel) liteAudioAsrModel else audioAsrModel
-            val response = withTimeout(60_000L) {
-                activeAudioModel.generateContent(promptContent)
+            val primaryModel = if (preferLiteModel) liteAudioAsrModel else audioAsrModel
+            val primaryName = if (preferLiteModel) "gemini-3.5-flash-lite" else "gemini-3.8-flash"
+            var usedModelName = primaryName
+            val response = try {
+                withTimeout(60_000L) {
+                    primaryModel.generateContent(promptContent)
+                }
+            } catch (primaryErr: Exception) {
+                if (primaryErr is CancellationException && primaryErr !is TimeoutCancellationException) {
+                    throw primaryErr
+                }
+                if (!preferLiteModel && !isQuotaOrCreditExhaustedError(primaryErr) && !isAppCheckTransientError(primaryErr)) {
+                    Log.w(TAG, "Primary audio ASR failed; retrying with gemini-3.5-flash-lite", primaryErr)
+                    usedModelName = "gemini-3.5-flash-lite"
+                    withTimeout(60_000L) {
+                        liteAudioAsrModel.generateContent(promptContent)
+                    }
+                } else {
+                    throw primaryErr
+                }
             }
             val rawJson = response.text
                 ?: return Result.failure(IllegalStateException("Audio transcription returned an empty response."))
@@ -861,7 +902,7 @@ class TranslationAiService {
                     chunkDurationMs = chunkDurationMs,
                     sourceLanguage = sourceLanguage,
                     targetLanguage = targetLanguage,
-                )
+                ).copy(modelUsed = usedModelName)
             )
         } catch (e: TimeoutCancellationException) {
             Log.w(TAG, "Audio transcription timed out", e)
@@ -940,10 +981,31 @@ class TranslationAiService {
             val response = withTimeout(20_000L) {
                 activeTranslationModel.generateContent(payload)
             }
+            val finishReason = response.candidates.firstOrNull()?.finishReason
+            if (finishReason == FinishReason.MAX_TOKENS) {
+                return Result.failure(
+                    OutputLimitTruncatedException(
+                        "Gemini translation response reached MAX_TOKENS limit for ${events.size} lines."
+                    )
+                )
+            }
             val rawJson = response.text
                 ?: return Result.failure(IllegalStateException("Translation model returned an empty response."))
 
-            val root = JSONObject(rawJson)
+            val root = try {
+                JSONObject(rawJson)
+            } catch (je: JSONException) {
+                val trimmed = rawJson.trimEnd()
+                if (!trimmed.endsWith("}")) {
+                    return Result.failure(
+                        OutputLimitTruncatedException(
+                            "Gemini returned truncated JSON output for ${events.size} lines.",
+                            je,
+                        )
+                    )
+                }
+                throw je
+            }
             val updates = parseSpeakerUpdates(root)
             if (updates.isNotEmpty()) {
                 onDiscoveredSpeakerUpdates(updates)
@@ -1589,8 +1651,19 @@ class TranslationAiService {
             return if (lastSpace >= 8) cut.substring(0, lastSpace).trimEnd(',', '-', ':', '/') else cut.trim()
         }
 
+        fun isOutputLimitTruncatedError(error: Throwable?): Boolean {
+            var cur = error
+            var depth = 0
+            while (cur != null && depth < 5) {
+                if (cur is OutputLimitTruncatedException) return true
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
+
         fun isQuotaOrCreditExhaustedError(error: Throwable?): Boolean {
-            if (error == null) return false
+            if (error == null || isOutputLimitTruncatedError(error)) return false
             val combined = buildString {
                 var cur: Throwable? = error
                 var depth = 0

@@ -261,22 +261,31 @@ class VideoExporter(private val context: Context) {
                     addRoundRect(boxRect, 22f, 22f, Path.Direction.CW)
                 }
 
-                // Append pointed mouth tail when target exists & showTail is enabled
+                // Append small pointed triangle pointer when target exists & showTail is enabled
                 if (project.styleSettings.showTail && placed.tailTarget != null && !placed.isAmbiguousFallback) {
                     val tx = placed.tailTarget.x * width
                     val ty = placed.tailTarget.y * height
                     val dx = tx - cx
                     val dy = ty - cy
                     val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
-                    val reach = (dist - 16f).coerceIn(12f, 44f)
-                    val tipX = cx + (dx / dist) * (reach + boxH * 0.45f)
-                    val tipY = cy + (dy / dist) * (reach + boxH * 0.45f)
-                    val tailBaseY = if (dy >= 0f) boxRect.bottom - 2f else boxRect.top + 2f
-                    val baseX = cx.coerceIn(boxRect.left + 20f, boxRect.right - 20f)
+                    val dirX = dx / dist
+                    val dirY = dy / dist
+                    val tX = if (kotlin.math.abs(dirX) > 1e-5f) (boxW * 0.5f) / kotlin.math.abs(dirX) else Float.MAX_VALUE
+                    val tY = if (kotlin.math.abs(dirY) > 1e-5f) (boxH * 0.5f) / kotlin.math.abs(dirY) else Float.MAX_VALUE
+                    val edgeHitDist = minOf(tX, tY)
+                    val edgeX = cx + dirX * edgeHitDist
+                    val edgeY = cy + dirY * edgeHitDist
+                    val stubReach = (dist - edgeHitDist - 12f).coerceIn(10f, 16f)
+                    val tipX = edgeX + dirX * stubReach
+                    val tipY = edgeY + dirY * stubReach
+                    val perpX = -dirY
+                    val perpY = dirX
+                    val baseInsetX = edgeX - dirX * 4f
+                    val baseInsetY = edgeY - dirY * 4f
                     val tailPath = Path().apply {
-                        moveTo(baseX - 9f, tailBaseY)
+                        moveTo(baseInsetX + perpX * 8f, baseInsetY + perpY * 8f)
                         lineTo(tipX, tipY)
-                        lineTo(baseX + 9f, tailBaseY)
+                        lineTo(baseInsetX - perpX * 8f, baseInsetY - perpY * 8f)
                         close()
                     }
                     contourPath.op(tailPath, Path.Op.UNION)

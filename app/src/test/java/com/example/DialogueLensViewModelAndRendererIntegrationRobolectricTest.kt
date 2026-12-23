@@ -390,6 +390,80 @@ class DialogueLensViewModelAndRendererIntegrationRobolectricTest {
         assertEquals("Normal-motion update sharing stableCueKey must have zero entry replays", 0, snap.entryAnimationReplays)
         assertEquals("Normal-motion single-authority renderer must have zero oscillations", 0, snap.renderedOscillations)
     }
+    @Test
+    fun viewModelStartsPlaybackOnPlayPressPreservesStartupPlayGraceAndUnblocksOnWebCaptions() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = DialogueLensViewModel(app)
+
+        // Case 1: YouTube project with opening dialogue ready
+        val openingCue = DialogueEvent(
+            id = "open_1",
+            startTimeMs = 0L,
+            endTimeMs = 20_000L,
+            sourceText = "Opening line ready for playback",
+            translatedText = "Opening line ready for playback",
+            speakerId = "spk_1",
+            speakerConfidence = 0.95f,
+            faceTrackId = null,
+            faceConfidence = 0f,
+            shotId = "shot_1",
+        )
+        val ytProj = makeProject(id = "yt_start_test", events = listOf(openingCue))
+        vm.loadProject(ytProj)
+        assertFalse(vm.uiState.value.isPlaying)
+
+        vm.togglePlayPause()
+        val afterPlay = vm.uiState.value
+        assertTrue("Pressing Play with loaded cues must enter playing state", afterPlay.isPlaying)
+        assertFalse(afterPlay.hasPendingPlayIntro)
+        assertFalse(afterPlay.isCinemaIntroActive)
+        assertEquals(true, afterPlay.streamPlayRequest?.second)
+
+        // Immediate pre-start WebView poll reporting isPlaying=false must NOT clobber startup grace
+        vm.onYouTubePlaybackState(positionMs = 0L, durationMs = 120_000L, isPlaying = false)
+        assertTrue(
+            "Pre-playback heartbeat within startup grace must keep isPlaying=true",
+            vm.uiState.value.isPlaying,
+        )
+
+        // Watch-now bypass / hold dismissal starts playback cleanly even with no cues yet
+        val emptyYtProj = makeProject(id = "yt_empty_bypass", events = emptyList())
+        vm.loadProject(emptyYtProj)
+        vm.dismissScoutCatchUpBuffering()
+        assertTrue("dismissScoutCatchUpBuffering must start playback", vm.uiState.value.isPlaying)
+        assertEquals(true, vm.uiState.value.streamPlayRequest?.second)
+
+        // Case 2: WebStream project receives captured captions and unblocks pending Play
+        val webProj = makeProject(id = "web_start_test", events = emptyList()).let { base ->
+            base.copy(
+                videoSource = VideoSource(
+                    uriString = "https://example.com/watch/1",
+                    displayName = "Web Stream Test",
+                    kind = VideoSourceKind.WEB_STREAM,
+                    durationMs = 120_000L,
+                    width = 1920,
+                    height = 1080,
+                ),
+            )
+        }
+        vm.loadProject(webProj)
+        vm.togglePlayPause()
+        vm.onWebStreamCapturedCaptions("""[{"startMs":0,"endMs":4000,"text":"First captured web line"}]""")
+        composeRule.waitForIdle()
+        val deadlineMs = System.currentTimeMillis() + 3_000L
+        while (vm.uiState.value.project.dialogueEvents.isEmpty() && System.currentTimeMillis() < deadlineMs) {
+            composeRule.waitForIdle()
+            Thread.sleep(25L)
+        }
+        assertTrue(
+            "Captured web captions must populate dialogueEvents",
+            vm.uiState.value.project.dialogueEvents.isNotEmpty(),
+        )
+        assertTrue(
+            "Captured web captions after user Play press must ensure isPlaying=true",
+            vm.uiState.value.isPlaying,
+        )
+    }
 }
 
 /**

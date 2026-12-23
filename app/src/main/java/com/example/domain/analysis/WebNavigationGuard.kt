@@ -284,6 +284,10 @@ object WebNavigationGuard {
             "google.com",
             "gstatic.com",
             "googleapis.com",
+            "googleusercontent.com",
+            "gvt1.com",
+            "gvt2.com",
+            "withyoutube.com",
         )
         return if (domain in trustedYouTubeDomains) {
             RedirectDecision.Allow

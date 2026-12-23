@@ -1,3 +1,64 @@
 <resources>
     <string name="app_name">DialogueLens</string>
+    <string name="capture_notification_channel_name">Playback Audio Capture</string>
+    <string name="capture_notification_channel_description">Shows while DialogueLens captures in-app playback audio to generate live English captions.</string>
+    <string name="capture_notification_title">Listening to playback audio</string>
+    <string name="capture_notification_body">Generating live English captions from audible video playback. Tap Stop to end capture.</string>
+    <string name="capture_notification_action_stop">Stop</string>
+
+    <string name="capture_action_start">Capture Audio</string>
+    <string name="capture_action_stop">Stop Capture</string>
+    <string name="capture_action_retry">Retry Capture</string>
+    <string name="capture_status_idle">Audio capture idle</string>
+    <string name="capture_status_awaiting_consent">Waiting for audio consent</string>
+    <string name="capture_status_listening">Listening</string>
+    <string name="capture_status_processing">Transcribing slice</string>
+    <string name="capture_status_silent_warning">Playback silent or muted</string>
+    <string name="capture_status_paused_or_ad">Paused for ad or seek</string>
+    <string name="capture_status_unsupported">Requires Android 10 or newer</string>
+    <string name="capture_status_denied">Audio capture permission denied</string>
+
+    <string name="capture_consent_sheet_title">Enable Live Audio Capture</string>
+    <string name="capture_consent_sheet_body">YouTube embeds do not expose subtitle files or lookahead audio directly. To hear the Japanese soundtrack and build fresh English captions while the video plays, Android requires Microphone access and a MediaProjection audio-capture confirmation.</string>
+    <string name="capture_consent_point_local">Audio stays in-memory on device only while capture is active and is sent solely in short slices to generate captions.</string>
+    <string name="capture_consent_point_unmuted">Keep the video unmuted while capturing so DialogueLens receives real speech instead of silence.</string>
+    <string name="capture_consent_point_1x">Captions arrive in real time as playback plays, without claiming unverified future lookahead.</string>
+    <string name="capture_consent_continue">Grant &amp; Start Capture</string>
+    <string name="capture_consent_cancel">Not Now</string>
+
+    <string name="capture_muted_banner_title">Video is muted</string>
+    <string name="capture_muted_banner_body">Unmute the YouTube player so AudioPlaybackCapture can hear spoken dialogue.</string>
+    <string name="capture_unmute_now">Unmute</string>
+
+    <string name="diagnostics_capture_card_title">YouTube Audio Capture Bridge &amp; Proof</string>
+    <string name="diagnostics_uid_mode_label">UID Filter</string>
+    <string name="diagnostics_uid_mode_same_app">Same App UID</string>
+    <string name="diagnostics_uid_mode_all_media">All Media</string>
+    <string name="diagnostics_slice_window_label">Slice Window</string>
+    <string name="diagnostics_export_wav">Export Sample WAV</string>
+    <string name="diagnostics_export_proof">Export Proof JSON</string>
+    <string name="diagnostics_copy_report">Copy Diagnostics</string>
+    <string name="diagnostics_share_report">Share</string>
+    <string name="diagnostics_copied_banner">Diagnostics copied — paste anywhere.</string>
+    <string name="diagnostics_no_artifact">No verified WAV audio slice captured yet. Start playback unmuted and tap Capture Audio.</string>
+
+    <string name="privacy_cloud_translation_bullet">• Cloud Translation: Subtitle dialogue lines use Firebase AI Logic (Gemini) by default. If Gemini quota is exhausted and you explicitly opt in below, only unfinished subtitle text chunks are sent through your authenticated backend to OpenAI up to your USD cap.</string>
+    <string name="openai_fallback_section_title">OpenAI Subtitle Fallback (Optional)</string>
+    <string name="openai_fallback_toggle_label">Use OpenAI backend if Gemini quota runs out</string>
+    <string name="openai_fallback_toggle_hint">Off by default. Applies strictly to unfinished subtitle text translation—never video/audio ASR or speaker vision.</string>
+    <string name="openai_fallback_backend_url_label">Authenticated Backend URL</string>
+    <string name="openai_fallback_backend_url_placeholder">https://your-dialoguelens-server.example.com</string>
+    <string name="openai_fallback_backend_url_helper">Leave blank to use OPENAI_API_KEY from AI Studio Secrets, or enter an optional authenticated https:// backend URL.</string>
+    <string name="openai_fallback_cap_label">Backend Spending Cap (USD)</string>
+    <string name="openai_fallback_cap_apply">Set Cap</string>
+    <string name="openai_fallback_check_status">Check Backend Status</string>
+    <string name="openai_fallback_status_active">Using OpenAI fallback.</string>
+    <string name="openai_fallback_confirm_title">Enable Paid OpenAI Fallback?</string>
+    <string name="openai_fallback_confirm_body">When Gemini API quota is exhausted, unfinished Japanese subtitle lines will translate via OpenAI (%1$s), strictly bounded by your $%2$.2f USD cap.</string>
+    <string name="openai_fallback_confirm_action">Enable Fallback</string>
+    <string name="openai_fallback_cancel_action">Keep Off</string>
+
+    <string name="youtube_player_recovering">Recovering YouTube HTML5 player…</string>
+    <string name="youtube_player_reload_action">Reload Player</string>
+    <string name="youtube_player_open_external">Open in YouTube App</string>
 </resources>

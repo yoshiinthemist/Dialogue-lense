@@ -77,10 +77,19 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MergeType
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import com.example.R
 import com.example.data.model.ChapterSource
 import com.example.data.model.ConfidenceTier
 import com.example.data.model.DialogueEvent
@@ -95,6 +104,9 @@ import com.example.data.model.Speaker
 import com.example.data.model.VideoSourceKind
 import com.example.data.subtitle.SubtitleParser
 import com.example.domain.analysis.TranscriptDiagnostics
+import com.example.domain.audio.CaptureUidFilterMode
+import com.example.domain.audio.PlaybackCaptureState
+import com.example.domain.audio.PlaybackCaptureStatus
 import com.example.domain.layout.VisualStabilityDiagnosticsSnapshot
 import com.example.domain.media.MediaCapabilities
 import com.example.domain.media.MediaSourceAdapterRegistry
@@ -179,12 +191,22 @@ fun TimelineSubtitleEditor(
     sentinelSnapshot: SentinelInspectorSnapshot = SentinelInspectorSnapshot(),
     releaseSnapshot: ReleasedPlaybackSnapshot = ReleasedPlaybackSnapshot(),
     youtubeCapabilities: YouTubeCapabilityReport = YouTubeCapabilityReport(),
+    playbackCaptureState: PlaybackCaptureState = PlaybackCaptureState(),
     quotaSaverMode: QuotaSaverMode = QuotaSaverMode.PRO_ACCURACY,
     onSelectQuotaMode: (QuotaSaverMode) -> Unit = {},
     onRetryAiTranscription: () -> Unit = {},
     onAttachSubtitleFile: () -> Unit = {},
     onInspectChapterNow: (String) -> Unit = {},
     onResetStabilityDiagnostics: () -> Unit = {},
+    onStartAudioCapture: () -> Unit = {},
+    onStopAudioCapture: () -> Unit = {},
+    onSelectCaptureUidMode: (CaptureUidFilterMode) -> Unit = {},
+    onSelectCaptureSliceSec: (Int) -> Unit = {},
+    onExportCapturedWav: () -> Unit = {},
+    onExportCaptureProofJson: () -> Unit = {},
+    onCopyDiagnosticsReport: () -> Unit = {},
+    onShareDiagnosticsReport: () -> Unit = {},
+    onBuildDiagnosticsReport: () -> String = { "" },
     modifier: Modifier = Modifier,
 ) {
     var activeTab by remember { mutableStateOf(initialTab) }
@@ -576,12 +598,22 @@ fun TimelineSubtitleEditor(
                     sentinelSnapshot = sentinelSnapshot,
                     releaseSnapshot = releaseSnapshot,
                     youtubeCapabilities = youtubeCapabilities,
+                    playbackCaptureState = playbackCaptureState,
                     quotaSaverMode = quotaSaverMode,
                     onSelectQuotaMode = onSelectQuotaMode,
                     onRetryAi = onRetryAiTranscription,
                     onAttachSubtitles = onAttachSubtitleFile,
                     onInspectChapterNow = onInspectChapterNow,
                     onResetStabilityDiagnostics = onResetStabilityDiagnostics,
+                    onStartAudioCapture = onStartAudioCapture,
+                    onStopAudioCapture = onStopAudioCapture,
+                    onSelectCaptureUidMode = onSelectCaptureUidMode,
+                    onSelectCaptureSliceSec = onSelectCaptureSliceSec,
+                    onExportCapturedWav = onExportCapturedWav,
+                    onExportCaptureProofJson = onExportCaptureProofJson,
+                    onCopyDiagnosticsReport = onCopyDiagnosticsReport,
+                    onShareDiagnosticsReport = onShareDiagnosticsReport,
+                    onBuildDiagnosticsReport = onBuildDiagnosticsReport,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -1749,19 +1781,431 @@ private fun StudioDiagnosticsTab(
     sentinelSnapshot: SentinelInspectorSnapshot = SentinelInspectorSnapshot(),
     releaseSnapshot: ReleasedPlaybackSnapshot = ReleasedPlaybackSnapshot(),
     youtubeCapabilities: YouTubeCapabilityReport = YouTubeCapabilityReport(),
+    playbackCaptureState: PlaybackCaptureState = PlaybackCaptureState(),
     quotaSaverMode: QuotaSaverMode,
     onSelectQuotaMode: (QuotaSaverMode) -> Unit,
     onRetryAi: () -> Unit,
     onAttachSubtitles: () -> Unit,
     onInspectChapterNow: (String) -> Unit = {},
     onResetStabilityDiagnostics: () -> Unit = {},
+    onStartAudioCapture: () -> Unit = {},
+    onStopAudioCapture: () -> Unit = {},
+    onSelectCaptureUidMode: (CaptureUidFilterMode) -> Unit = {},
+    onSelectCaptureSliceSec: (Int) -> Unit = {},
+    onExportCapturedWav: () -> Unit = {},
+    onExportCaptureProofJson: () -> Unit = {},
+    onCopyDiagnosticsReport: () -> Unit = {},
+    onShareDiagnosticsReport: () -> Unit = {},
+    onBuildDiagnosticsReport: () -> String = { "" },
     modifier: Modifier = Modifier,
 ) {
+    var copiedFeedback by remember { mutableStateOf(false) }
+    var showPreview by remember { mutableStateOf(false) }
+    var previewSnapshotText by remember { mutableStateOf("") }
+    LaunchedEffect(copiedFeedback) {
+        if (copiedFeedback) {
+            kotlinx.coroutines.delay(2_200L)
+            copiedFeedback = false
+        }
+    }
+
     LazyColumn(
         contentPadding = PaddingValues(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
         modifier = modifier.testTag("studio_diagnostics_list"),
     ) {
+        item(key = "copy_diagnostics_snapshot_card") {
+            Surface(
+                color = CinemaSurface,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, LensMint.copy(alpha = 0.55f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("copy_diagnostics_snapshot_card"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Partial-Playback Diagnostics Snapshot",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "Copies playhead cues, bubble placement, Scout/API status, stability counters, and audio slices—ready to paste even from partial playback.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Button(
+                            onClick = {
+                                previewSnapshotText = onBuildDiagnosticsReport()
+                                onCopyDiagnosticsReport()
+                                copiedFeedback = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("diagnostics_copy_report_button"),
+                        ) {
+                            Icon(
+                                imageVector = if (copiedFeedback) Icons.Filled.CheckCircle else Icons.Filled.ContentCopy,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = if (copiedFeedback) {
+                                    "Copied!"
+                                } else {
+                                    stringResource(R.string.diagnostics_copy_report)
+                                },
+                                fontSize = 12.5.sp,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onShareDiagnosticsReport,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("diagnostics_share_report_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Share,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = stringResource(R.string.diagnostics_share_report),
+                                fontSize = 12.sp,
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                if (!showPreview) {
+                                    previewSnapshotText = onBuildDiagnosticsReport()
+                                }
+                                showPreview = !showPreview
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("diagnostics_preview_toggle_button"),
+                        ) {
+                            Text(
+                                text = if (showPreview) "Hide" else "Preview",
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+                    if (showPreview) {
+                        val previewBody = previewSnapshotText.ifBlank { onBuildDiagnosticsReport() }
+                        Surface(
+                            color = CinemaElevated,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(180.dp)
+                                .testTag("diagnostics_preview_box"),
+                        ) {
+                            SelectionContainer {
+                                Text(
+                                    text = previewBody,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.5.sp,
+                                        lineHeight = 14.sp,
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier
+                                        .padding(10.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (project.videoSource.kind == VideoSourceKind.YOUTUBE_COMPLIANT ||
+            playbackCaptureState.isCaptureActive ||
+            playbackCaptureState.recentArtifacts.isNotEmpty()
+        ) {
+            item(key = "youtube_audio_capture_proof_card") {
+                val captureAccent = when (playbackCaptureState.status) {
+                    PlaybackCaptureStatus.LISTENING -> LensMint
+                    PlaybackCaptureStatus.SILENT_WARNING,
+                    PlaybackCaptureStatus.PAUSED_OR_AD -> WarmAmber
+                    PlaybackCaptureStatus.PERMISSION_DENIED,
+                    PlaybackCaptureStatus.REVOKED,
+                    PlaybackCaptureStatus.ERROR,
+                    PlaybackCaptureStatus.UNSUPPORTED_OS -> ConfidenceLowColor
+                    else -> LensSky
+                }
+                Surface(
+                    color = CinemaSurface,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, captureAccent.copy(alpha = 0.50f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("youtube_audio_capture_proof_card"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.diagnostics_capture_card_title),
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = playbackCaptureState.statusMessage,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = captureAccent,
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    if (playbackCaptureState.isCaptureActive) {
+                                        onStopAudioCapture()
+                                    } else {
+                                        onStartAudioCapture()
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("diagnostics_capture_toggle_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.GraphicEq,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = stringResource(
+                                        if (playbackCaptureState.isCaptureActive) {
+                                            R.string.capture_action_stop
+                                        } else {
+                                            R.string.capture_action_start
+                                        },
+                                    ),
+                                    fontSize = 12.sp,
+                                )
+                            }
+                        }
+
+                        if (playbackCaptureState.isCaptureActive) {
+                            val normalizedMeter = (playbackCaptureState.liveRmsLevel * 12f).coerceIn(0f, 1f)
+                            LinearProgressIndicator(
+                                progress = { normalizedMeter },
+                                color = captureAccent,
+                                trackColor = CinemaElevated,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp)),
+                            )
+                            DiagnosticMetricRow(
+                                "Live PCM level / slice",
+                                "RMS ${String.format(java.util.Locale.US, "%.4f", playbackCaptureState.liveRmsLevel)} · Peak ${String.format(java.util.Locale.US, "%.3f", playbackCaptureState.livePeakLevel)} · ${playbackCaptureState.currentBufferFillMs / 1000L}s/${playbackCaptureState.sliceDurationSec}s",
+                            )
+                        }
+
+                        DiagnosticMetricRow(
+                            "Capture consent / artifact",
+                            "consent=${if (youtubeCapabilities.hasPlaybackCaptureConsent) "Yes" else "No"} · verifiedWav=${if (youtubeCapabilities.hasVerifiedAudioArtifact) "Yes" else "No"} · lookahead=${if (youtubeCapabilities.hasAheadOfPlaybackAccess) "Yes" else "1x live only"}",
+                        )
+                        DiagnosticMetricRow(
+                            "Slice counts",
+                            "${playbackCaptureState.verifiedSliceCount} verified · ${playbackCaptureState.discardedSilentCount} silent dropped · ${playbackCaptureState.discardedDiscontinuityCount} resets",
+                        )
+
+                        Text(
+                            text = stringResource(R.string.diagnostics_uid_mode_label),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilterChip(
+                                selected = playbackCaptureState.uidFilterMode == CaptureUidFilterMode.SAME_APP_UID,
+                                onClick = { onSelectCaptureUidMode(CaptureUidFilterMode.SAME_APP_UID) },
+                                label = { Text(stringResource(R.string.diagnostics_uid_mode_same_app), fontSize = 11.5.sp) },
+                                modifier = Modifier.testTag("uid_filter_same_app_chip"),
+                            )
+                            FilterChip(
+                                selected = playbackCaptureState.uidFilterMode == CaptureUidFilterMode.ALL_MEDIA_USAGE,
+                                onClick = { onSelectCaptureUidMode(CaptureUidFilterMode.ALL_MEDIA_USAGE) },
+                                label = { Text(stringResource(R.string.diagnostics_uid_mode_all_media), fontSize = 11.5.sp) },
+                                modifier = Modifier.testTag("uid_filter_all_media_chip"),
+                            )
+                        }
+
+                        Text(
+                            text = stringResource(R.string.diagnostics_slice_window_label),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            listOf(15, 20, 30).forEach { sec ->
+                                FilterChip(
+                                    selected = playbackCaptureState.sliceDurationSec == sec,
+                                    onClick = { onSelectCaptureSliceSec(sec) },
+                                    label = { Text("${sec}s", fontSize = 11.5.sp) },
+                                    modifier = Modifier.testTag("slice_window_${sec}s_chip"),
+                                )
+                            }
+                        }
+
+                    }
+                }
+            }
+
+            item(key = "youtube_audio_capture_artifact_card") {
+                val captureAccent = when (playbackCaptureState.status) {
+                    PlaybackCaptureStatus.LISTENING -> LensMint
+                    PlaybackCaptureStatus.SILENT_WARNING,
+                    PlaybackCaptureStatus.PAUSED_OR_AD -> WarmAmber
+                    PlaybackCaptureStatus.PERMISSION_DENIED,
+                    PlaybackCaptureStatus.REVOKED,
+                    PlaybackCaptureStatus.ERROR,
+                    PlaybackCaptureStatus.UNSUPPORTED_OS -> ConfidenceLowColor
+                    else -> LensSky
+                }
+                Surface(
+                    color = CinemaSurface,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, captureAccent.copy(alpha = 0.35f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("youtube_audio_capture_artifact_card"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val latest = playbackCaptureState.latestArtifact
+                        if (latest == null) {
+                            Text(
+                                text = stringResource(R.string.diagnostics_no_artifact),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            Surface(
+                                color = CinemaElevated,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("latest_captured_artifact_box"),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    DiagnosticMetricRow(
+                                        "Latest WAV slice",
+                                        "${latest.videoId} · ${SubtitleParser.formatCompactTime(latest.mediaStartMs)}–${SubtitleParser.formatCompactTime(latest.mediaEndMs)}",
+                                    )
+                                    DiagnosticMetricRow(
+                                        "WAV bytes & format",
+                                        "${latest.wavByteCount} B @ ${latest.sampleRateHz}Hz mono",
+                                    )
+                                    DiagnosticMetricRow(
+                                        "SHA-256 prefix",
+                                        latest.sha256Prefix,
+                                    )
+                                    DiagnosticMetricRow(
+                                        "RMS / Peak",
+                                        "${String.format(java.util.Locale.US, "%.4f", latest.rmsAmplitude)} / ${String.format(java.util.Locale.US, "%.3f", latest.peakAmplitude)}",
+                                    )
+                                    DiagnosticMetricRow(
+                                        "Latencies (enc/AI/gate)",
+                                        "${latest.stageMetrics.encodeMs}ms / ${latest.stageMetrics.aiInferenceMs}ms / ${latest.stageMetrics.releaseGateMs}ms",
+                                    )
+                                    if (latest.stageMetrics.modelLabel.isNotBlank()) {
+                                        DiagnosticMetricRow(
+                                            "Model",
+                                            "${latest.stageMetrics.providerLabel} · ${latest.stageMetrics.modelLabel}",
+                                        )
+                                    }
+                                    if (latest.rawJapaneseLines.isNotEmpty()) {
+                                        Text(
+                                            text = "Source: ${latest.rawJapaneseLines.take(2).joinToString(" / ")}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = LensSky,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (latest.englishCueLines.isNotEmpty()) {
+                                        Text(
+                                            text = "EN: ${latest.englishCueLines.take(2).joinToString(" / ")}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = LensMint,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (!latest.errorNote.isNullOrBlank()) {
+                                        Text(
+                                            text = latest.errorNote,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = WarmAmber,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = onExportCapturedWav,
+                                enabled = playbackCaptureState.verifiedSliceCount > 0,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("export_captured_wav_button"),
+                            ) {
+                                Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text(stringResource(R.string.diagnostics_export_wav), fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = onExportCaptureProofJson,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("export_capture_proof_button"),
+                            ) {
+                                Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text(stringResource(R.string.diagnostics_export_proof), fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 0. Two-Scout Release Gate & Reference Provenance (Prepare -> Review -> Release)
         item(key = "two_scout_release_gate_card") {
             Surface(

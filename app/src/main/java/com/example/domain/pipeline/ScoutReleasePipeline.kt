@@ -155,11 +155,15 @@ data class YouTubeCapabilityReport(
     val hasProgrammaticCaptions: Boolean = false,
     val hasRawAudioAccess: Boolean = false,
     val hasFutureFrameAccess: Boolean = false,
+    val hasPlaybackCaptureConsent: Boolean = false,
+    val hasVerifiedAudioArtifact: Boolean = false,
+    val hasAheadOfPlaybackAccess: Boolean = false,
     val captionProvenance: String = "Unavailable",
-    val limitationNote: String = "YouTube IFrame player controls playback only; raw audio and future frames are not exposed locally.",
+    val captureProvenanceDetail: String = "AudioPlaybackCapture not active",
+    val limitationNote: String = "YouTube IFrame player controls playback only; raw audio requires consented 1x AudioPlaybackCapture and future frames remain inaccessible.",
 ) {
     val canIndependentlyVerifyAudio: Boolean
-        get() = hasRawAudioAccess || hasProgrammaticCaptions
+        get() = hasRawAudioAccess || hasVerifiedAudioArtifact || hasProgrammaticCaptions
 }
 
 /**
@@ -570,7 +574,7 @@ class Scout2IndependentReviewer {
                             if (canCompareAgainstTranslated) {
                                 repairedDialogueCount++
                                 verifiedCueCount++
-                                notes.add("Repaired cue ${evt.id} using ${referenceTrack?.originKind?.label} reference (${semantic.reason})")
+                                notes.add("Repaired cue ${evt.id} using ${referenceTrack.originKind.label} reference (${semantic.reason})")
                                 cueReviews.add(
                                     CueReviewRecord(
                                         eventId = evt.id,
@@ -580,7 +584,7 @@ class Scout2IndependentReviewer {
                                         isTranslationVerified = true,
                                         needsTranslation = false,
                                         wordingMethod = WordingVerificationMethod.CAPTION_ALIGNMENT,
-                                        note = "Repaired from ${referenceTrack?.originKind?.label} (${semantic.reason})",
+                                        note = "Repaired from ${referenceTrack.originKind.label} (${semantic.reason})",
                                     )
                                 )
                                 evt.copy(

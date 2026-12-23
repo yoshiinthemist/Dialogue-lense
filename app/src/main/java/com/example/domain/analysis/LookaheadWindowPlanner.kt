@@ -2,9 +2,11 @@ package com.example.domain.analysis
 
 import com.example.data.model.DialogueEvent
 import com.example.data.model.DialogueLensProject
+import com.example.data.model.DialogueType
 import com.example.data.model.QuotaSaverMode
 import com.example.data.model.SubtitleSourceKind
 import kotlin.math.abs
+import kotlin.math.hypot
 
 enum class ScoutExecutionTier(
     val modelId: String?,
@@ -535,21 +537,40 @@ object LookaheadWindowPlanner {
                 continue
             }
 
-            val duplicateMatch = merged.firstOrNull { prev ->
+            val duplicateIdx = merged.indexOfFirst { prev ->
                 areDuplicateUtterances(prev, candidate)
             }
-            if (duplicateMatch != null) {
-                rejectedCount++
-                decisions.add(
-                    DuplicateDecisionRecord(
-                        accepted = false,
-                        reason = "TEMPORAL_OVERLAP_SAME_UTTERANCE",
-                        incomingTextPreview = candidate.sourceText.take(48),
-                        incomingStartMs = candidate.startTimeMs,
-                        matchedStartMs = duplicateMatch.startTimeMs,
-                        speakerId = candidate.speakerId,
+            if (duplicateIdx >= 0) {
+                val duplicateMatch = merged[duplicateIdx]
+                if (!duplicateMatch.lockedByUser && shouldPreferIncomingDuplicate(duplicateMatch, candidate)) {
+                    merged[duplicateIdx] = candidate.copy(
+                        id = duplicateMatch.id,
+                        stableCueKey = duplicateMatch.stableCueKey.ifBlank { duplicateMatch.id },
                     )
-                )
+                    acceptedCount++
+                    decisions.add(
+                        DuplicateDecisionRecord(
+                            accepted = true,
+                            reason = "REPLACED_LOWER_QUALITY_DUPLICATE",
+                            incomingTextPreview = candidate.sourceText.take(48),
+                            incomingStartMs = candidate.startTimeMs,
+                            matchedStartMs = duplicateMatch.startTimeMs,
+                            speakerId = candidate.speakerId,
+                        )
+                    )
+                } else {
+                    rejectedCount++
+                    decisions.add(
+                        DuplicateDecisionRecord(
+                            accepted = false,
+                            reason = "TEMPORAL_OVERLAP_SAME_UTTERANCE",
+                            incomingTextPreview = candidate.sourceText.take(48),
+                            incomingStartMs = candidate.startTimeMs,
+                            matchedStartMs = duplicateMatch.startTimeMs,
+                            speakerId = candidate.speakerId,
+                        )
+                    )
+                }
                 continue
             }
 
@@ -869,10 +890,43 @@ object LookaheadWindowPlanner {
         return best
     }
 
+    private fun normalizedSpeakerKey(speakerId: String?): String? =
+        speakerId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("UNCERTAIN", ignoreCase = true) }
+
+    private fun shouldPreferIncomingDuplicate(
+        existing: DialogueEvent,
+        incoming: DialogueEvent,
+    ): Boolean {
+        if (existing.lockedByUser) return false
+        if (existing.needsTranslation && !incoming.needsTranslation && incoming.translatedText.isNotBlank()) {
+            return true
+        }
+        if (!existing.needsTranslation && incoming.needsTranslation) {
+            return false
+        }
+        val existingTranslated = existing.translatedText.trim()
+        val incomingTranslated = incoming.translatedText.trim()
+        if (existingTranslated.isBlank() && incomingTranslated.isNotBlank()) return true
+        if (existingTranslated.isNotBlank() && incomingTranslated.isBlank()) return false
+
+        val existingEllipsis = existingTranslated.endsWith("...") || existingTranslated.endsWith("…")
+        val incomingEllipsis = incomingTranslated.endsWith("...") || incomingTranslated.endsWith("…")
+        if (existingEllipsis && !incomingEllipsis && incomingTranslated.length >= existingTranslated.length) {
+            return true
+        }
+        if (incomingTranslated.length >= existingTranslated.length + 12 &&
+            existing.speakerConfidence <= incoming.speakerConfidence + 0.1f
+        ) {
+            return true
+        }
+        return false
+    }
+
     /**
      * Identity-aware utterance deduplication: two events represent the same spoken utterance
      * ONLY when they share compatible speaker identity AND genuine temporal overlap (or tiny
-     * re-segmentation boundary jitter) alongside equivalent text.
+     * re-segmentation boundary jitter) alongside equivalent text OR substantially overlapping
+     * simultaneous SPOKEN turns by the same resolved speaker.
      *
      * Identical dialogue at distinct non-overlapping timestamps (or from distinct speakers)
      * is ALWAYS preserved.
@@ -882,14 +936,58 @@ object LookaheadWindowPlanner {
         cand: DialogueEvent,
     ): Boolean {
         if (!areSpeakersCompatible(prev.speakerId, cand.speakerId)) return false
-        return areTemporallyOverlappingEquivalentText(
-            prevStartMs = prev.startTimeMs,
-            prevEndMs = prev.endTimeMs,
-            prevText = prev.sourceText,
-            candStartMs = cand.startTimeMs,
-            candEndMs = cand.endTimeMs,
-            candText = cand.sourceText,
-        )
+        if ((prev.dialogueType == DialogueType.SOUND_DESCRIPTION) != (cand.dialogueType == DialogueType.SOUND_DESCRIPTION)) {
+            return false
+        }
+        if (areTemporallyOverlappingEquivalentText(
+                prevStartMs = prev.startTimeMs,
+                prevEndMs = prev.endTimeMs,
+                prevText = prev.sourceText,
+                candStartMs = cand.startTimeMs,
+                candEndMs = cand.endTimeMs,
+                candText = cand.sourceText,
+            )
+        ) {
+            return true
+        }
+        if (areTemporallyOverlappingEquivalentText(
+                prevStartMs = prev.startTimeMs,
+                prevEndMs = prev.endTimeMs,
+                prevText = prev.translatedText,
+                candStartMs = cand.startTimeMs,
+                candEndMs = cand.endTimeMs,
+                candText = cand.translatedText,
+            )
+        ) {
+            return true
+        }
+
+        val prevSafeEnd = maxOf(prev.endTimeMs, prev.startTimeMs + 350L)
+        val candSafeEnd = maxOf(cand.endTimeMs, cand.startTimeMs + 350L)
+        val overlapMs = (minOf(prevSafeEnd, candSafeEnd) - maxOf(prev.startTimeMs, cand.startTimeMs)).coerceAtLeast(0L)
+        val overlapRatio = temporalOverlapRatio(prev, cand)
+
+        if (prev.dialogueType == DialogueType.SPOKEN && cand.dialogueType == DialogueType.SPOKEN) {
+            val prevSpk = normalizedSpeakerKey(prev.speakerId)
+            val candSpk = normalizedSpeakerKey(cand.speakerId)
+            // Same resolved speaker cannot physically utter two distinct SPOKEN sentences simultaneously
+            if (prevSpk != null && candSpk != null && prevSpk.equals(candSpk, ignoreCase = true)) {
+                if (overlapRatio >= 0.50f && overlapMs >= 450L) {
+                    return true
+                }
+            } else if (prevSpk == null && candSpk == null &&
+                prev.anchorPosition != null && cand.anchorPosition != null
+            ) {
+                val anchorDist = hypot(
+                    (prev.anchorPosition.x - cand.anchorPosition.x).toDouble(),
+                    (prev.anchorPosition.y - cand.anchorPosition.y).toDouble(),
+                ).toFloat()
+                if (anchorDist < 0.16f && overlapRatio >= 0.70f && overlapMs >= 500L) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     fun areTemporallyOverlappingEquivalentText(
@@ -918,15 +1016,15 @@ object LookaheadWindowPlanner {
     }
 
     fun areSpeakersCompatible(firstSpeakerId: String?, secondSpeakerId: String?): Boolean {
-        val a = firstSpeakerId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("UNCERTAIN", ignoreCase = true) }
-        val b = secondSpeakerId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("UNCERTAIN", ignoreCase = true) }
+        val a = normalizedSpeakerKey(firstSpeakerId)
+        val b = normalizedSpeakerKey(secondSpeakerId)
         if (a != null && b != null) {
             return a.equals(b, ignoreCase = true)
         }
         return true
     }
 
-    private fun temporalOverlapRatio(a: DialogueEvent, b: DialogueEvent): Float {
+    internal fun temporalOverlapRatio(a: DialogueEvent, b: DialogueEvent): Float {
         val aEnd = maxOf(a.endTimeMs, a.startTimeMs + 350L)
         val bEnd = maxOf(b.endTimeMs, b.startTimeMs + 350L)
         val overlap = (minOf(aEnd, bEnd) - maxOf(a.startTimeMs, b.startTimeMs)).coerceAtLeast(0L)
@@ -941,7 +1039,12 @@ object LookaheadWindowPlanner {
         if (prevNorm == candNorm) return true
 
         val shorter = minOf(prevNorm.length, candNorm.length)
-        if (shorter >= 12 && (prevNorm.contains(candNorm) || candNorm.contains(prevNorm))) {
+        val hasCjk = prevNorm.any { it.code > 0x2E80 } || candNorm.any { it.code > 0x2E80 }
+        val minContainmentLen = if (hasCjk) 7 else 12
+        if (shorter >= minContainmentLen && (prevNorm.contains(candNorm) || candNorm.contains(prevNorm))) {
+            return true
+        }
+        if (hasCjk && prevNorm.length >= 4 && candNorm.length >= 4 && characterBigramDice(prevNorm, candNorm) >= 0.58f) {
             return true
         }
         val prevWords = tokenizeComparisonWords(prevText)
@@ -954,6 +1057,25 @@ object LookaheadWindowPlanner {
             }
         }
         return false
+    }
+
+    private fun characterBigramDice(a: String, b: String): Float {
+        if (a.length < 2 || b.length < 2) return if (a == b) 1f else 0f
+        val aBigrams = HashMap<String, Int>(a.length)
+        for (i in 0 until a.length - 1) {
+            val bg = a.substring(i, i + 2)
+            aBigrams[bg] = (aBigrams[bg] ?: 0) + 1
+        }
+        var matches = 0
+        for (i in 0 until b.length - 1) {
+            val bg = b.substring(i, i + 2)
+            val remaining = aBigrams[bg] ?: 0
+            if (remaining > 0) {
+                matches++
+                aBigrams[bg] = remaining - 1
+            }
+        }
+        return (2f * matches.toFloat()) / ((a.length - 1) + (b.length - 1)).toFloat()
     }
 
     private fun tokenizeComparisonWords(raw: String): Set<String> =

@@ -26,12 +26,26 @@ export interface PersistedPolicyRow {
   updatedAtMs: number;
 }
 
+export interface OpenAiFallbackLedgerRow {
+  id: number;
+  capUsd: number;
+  spentUsd: number;
+  requestCount: number;
+  inputTokensTotal: number;
+  outputTokensTotal: number;
+  updatedAtMs: number;
+}
+
 export class DurableJobDatabase {
   private readonly db: DatabaseSync;
   public readonly dbPath: string;
+  private readonly defaultOpenAiCapUsd: number;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options?: { defaultOpenAiCapUsd?: number }) {
     this.dbPath = dbPath;
+    const rawCap = options?.defaultOpenAiCapUsd ?? 2.0;
+    this.defaultOpenAiCapUsd =
+      Number.isFinite(rawCap) && rawCap >= 0 ? Math.min(100, rawCap) : 2.0;
     const dir = path.dirname(dbPath);
     if (dir && dir !== '.' && !fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
@@ -143,6 +157,31 @@ export class DurableJobDatabase {
         INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, ${Date.now()});
       `);
     }
+
+    if (!applied.has(2)) {
+      const now = Date.now();
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS openai_fallback_ledger (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          cap_usd REAL NOT NULL DEFAULT 2.0,
+          spent_usd REAL NOT NULL DEFAULT 0.0,
+          request_count INTEGER NOT NULL DEFAULT 0,
+          input_tokens_total INTEGER NOT NULL DEFAULT 0,
+          output_tokens_total INTEGER NOT NULL DEFAULT 0,
+          updated_at_ms INTEGER NOT NULL
+        );
+      `);
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO openai_fallback_ledger (
+            id, cap_usd, spent_usd, request_count, input_tokens_total, output_tokens_total, updated_at_ms
+          ) VALUES (1, ?, 0.0, 0, 0, 0, ?)`,
+        )
+        .run(this.defaultOpenAiCapUsd, now);
+      this.db
+        .prepare(`INSERT INTO schema_migrations (version, applied_at_ms) VALUES (2, ?)`)
+        .run(now);
+    }
   }
 
   getPolicyState(): PersistedPolicyRow {
@@ -249,6 +288,97 @@ export class DurableJobDatabase {
       )
       .run(now);
     return this.getPolicyState();
+  }
+
+  getOpenAiLedger(): OpenAiFallbackLedgerRow {
+    const row = this.db.prepare('SELECT * FROM openai_fallback_ledger WHERE id = 1').get() as Record<
+      string,
+      unknown
+    >;
+    return {
+      id: 1,
+      capUsd: Number(row.cap_usd),
+      spentUsd: Number(row.spent_usd),
+      requestCount: Number(row.request_count),
+      inputTokensTotal: Number(row.input_tokens_total),
+      outputTokensTotal: Number(row.output_tokens_total),
+      updatedAtMs: Number(row.updated_at_ms),
+    };
+  }
+
+  setOpenAiSpendingCap(capUsd: number): OpenAiFallbackLedgerRow {
+    const normalized = Number.isFinite(capUsd) ? Math.max(0, Math.min(100, capUsd)) : 0;
+    const now = Date.now();
+    this.db
+      .prepare(`UPDATE openai_fallback_ledger SET cap_usd = ?, updated_at_ms = ? WHERE id = 1`)
+      .run(normalized, now);
+    this.db
+      .prepare(
+        `INSERT INTO budget_events (event_type, job_id, detail, created_at_ms)
+         VALUES ('openai_cap_updated', NULL, ?, ?)`,
+      )
+      .run(`cap_usd=${normalized.toFixed(4)}`, now);
+    return this.getOpenAiLedger();
+  }
+
+  checkOpenAiBudget(
+    estimatedMaxCostUsd: number,
+    clientCapUsd?: number,
+  ): { allowed: boolean; effectiveCapUsd: number; ledger: OpenAiFallbackLedgerRow } {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const ledger = this.getOpenAiLedger();
+      const effectiveCapUsd =
+        clientCapUsd !== undefined && Number.isFinite(clientCapUsd) && clientCapUsd >= 0
+          ? Math.min(ledger.capUsd, clientCapUsd)
+          : ledger.capUsd;
+      const safeEst = Number.isFinite(estimatedMaxCostUsd) && estimatedMaxCostUsd > 0 ? estimatedMaxCostUsd : 0;
+      const allowed = effectiveCapUsd > 0 && ledger.spentUsd + safeEst <= effectiveCapUsd + 1e-9;
+      this.db.exec('COMMIT');
+      return { allowed, effectiveCapUsd, ledger };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  recordOpenAiSpend(params: {
+    costUsd: number;
+    inputTokens: number;
+    outputTokens: number;
+    detail: string;
+  }): OpenAiFallbackLedgerRow {
+    const now = Date.now();
+    const safeCost = Number.isFinite(params.costUsd) && params.costUsd >= 0 ? params.costUsd : 0;
+    const safeIn = Number.isFinite(params.inputTokens) && params.inputTokens > 0 ? Math.round(params.inputTokens) : 0;
+    const safeOut =
+      Number.isFinite(params.outputTokens) && params.outputTokens > 0 ? Math.round(params.outputTokens) : 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(
+          `UPDATE openai_fallback_ledger
+           SET spent_usd = spent_usd + ?,
+               request_count = request_count + 1,
+               input_tokens_total = input_tokens_total + ?,
+               output_tokens_total = output_tokens_total + ?,
+               updated_at_ms = ?
+           WHERE id = 1`,
+        )
+        .run(safeCost, safeIn, safeOut, now);
+      this.db
+        .prepare(
+          `INSERT INTO budget_events (event_type, job_id, detail, created_at_ms)
+           VALUES ('openai_fallback_translation', NULL, ?, ?)`,
+        )
+        .run(params.detail, now);
+      const updated = this.getOpenAiLedger();
+      this.db.exec('COMMIT');
+      return updated;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   insertUpload(upload: UploadRecord): void {

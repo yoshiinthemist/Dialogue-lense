@@ -153,9 +153,9 @@ fun CinemaIntroOverlay(
 
                     Text(
                         text = when {
-                            isErrorOrTimeout -> readinessSnapshot?.failureReason?.ifBlank {
+                            isErrorOrTimeout -> readinessSnapshot.failureReason.ifBlank {
                                 "This section could not be prepared in time."
-                            } ?: "This section could not be prepared in time."
+                            }
                             willAutoResume -> "Playback will resume automatically once dialogue is synced."
                             else -> "Syncing speakers and timing for this moment."
                         },

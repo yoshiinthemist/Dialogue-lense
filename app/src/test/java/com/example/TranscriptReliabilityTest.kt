@@ -699,4 +699,96 @@ class TranscriptReliabilityTest {
         assertEquals(listOf(TimeWindowRange(0L, 120_000L)), ledger.bufferedRanges())
         assertEquals(0, ledger.summary().unresolvedGapCount)
     }
+
+    @Test
+    fun overlappingParaphrasedTranslationsFromSameSpeakerAreDeduplicatedKeepingCleanLine() {
+        val truncatedStub = DialogueEvent(
+            id = "dup_stub",
+            startTimeMs = 181_100L,
+            endTimeMs = 184_300L,
+            sourceText = "なので、確かに自然な日本語を話せたら",
+            translatedText = "So, yeah, it's definitely true that...",
+            speakerId = "spk_layla",
+            speakerConfidence = 0.85f,
+            faceTrackId = null,
+            faceConfidence = 0f,
+            shotId = "shot_1",
+            dialogueType = DialogueType.SPOKEN,
+            placementMode = PlacementMode.AUTO,
+        )
+        val cleanComplete = DialogueEvent(
+            id = "dup_clean",
+            startTimeMs = 181_000L,
+            endTimeMs = 184_200L,
+            sourceText = "なので、確かに、自然な日本語を話せたら、",
+            translatedText = "So indeed, if you can speak natural Japanese,",
+            speakerId = "spk_layla",
+            speakerConfidence = 0.90f,
+            faceTrackId = null,
+            faceConfidence = 0f,
+            shotId = "shot_1",
+            dialogueType = DialogueType.SPOKEN,
+            placementMode = PlacementMode.AUTO,
+        )
+        assertTrue(
+            "Japanese CJK near-match + same speaker overlap must classify as duplicate utterance",
+            LookaheadWindowPlanner.areDuplicateUtterances(truncatedStub, cleanComplete),
+        )
+        val report = LookaheadWindowPlanner.mergeWindowDialogueEventsWithReport(
+            existing = listOf(truncatedStub),
+            incoming = listOf(cleanComplete),
+            windowStartMs = 180_000L,
+            windowEndMs = 195_000L,
+        )
+        assertEquals(1, report.events.size)
+        assertEquals("So indeed, if you can speak natural Japanese,", report.events.first().translatedText)
+    }
+
+    @Test
+    fun partialPlaybackDiagnosticsReportIncludesUsefulDetailsAtEarlyPosition() {
+        val evt = makeEvent("cue_partial", 1_000L, 4_000L, "Opening Japanese line", speakerId = "spk_a")
+        val state = com.example.ui.state.DialogueLensUiState(
+            project = com.example.data.model.DialogueLensProject(
+                id = "proj_partial",
+                title = "Partial Play Test",
+                videoSource = com.example.data.model.VideoSource(
+                    uriString = "https://youtube.com/watch?v=dQw4w9WgXcQ",
+                    displayName = "Partial Play Test",
+                    kind = com.example.data.model.VideoSourceKind.YOUTUBE_COMPLIANT,
+                    durationMs = 300_000L,
+                    width = 1280,
+                    height = 720,
+                    youtubeVideoId = "dQw4w9WgXcQ",
+                ),
+                createdAtEpochMs = 1_000L,
+                sourceLanguage = "Japanese",
+                targetLanguage = "English",
+                speakers = listOf(Speaker(id = "spk_a", defaultLabel = "Layla")),
+                shots = emptyList(),
+                faceTracks = emptyList(),
+                dialogueEvents = listOf(evt),
+            ),
+            currentTimeMs = 2_400L,
+            isPlaying = false,
+            scoutStatusText = "Scout paused after first slice",
+            scoutCompletedWindows = 1,
+            scoutTotalWindows = 10,
+            transcriptDiagnostics = com.example.domain.analysis.TranscriptDiagnostics(
+                requestedWindows = 2,
+                completedWindows = 1,
+                verifiedDialogueCount = 1,
+                rejectedDuplicates = 1,
+            ),
+        )
+        val report = com.example.ui.state.formatPartialPlaybackDiagnosticsReport(
+            state = state,
+            appCheckSummary = "Debug App Check healthy",
+            capturedAtEpochMs = 1_700_000_000_000L,
+        )
+        assertTrue(report.contains("=== DialogueLens Diagnostics Snapshot ==="))
+        assertTrue(report.contains("vid=dQw4w9WgXcQ"))
+        assertTrue(report.contains("Playhead Cues (1 matching"))
+        assertTrue(report.contains("Opening Japanese line"))
+        assertTrue(report.contains("windows=1/10"))
+    }
 }

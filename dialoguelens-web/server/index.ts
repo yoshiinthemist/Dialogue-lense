@@ -15,6 +15,11 @@ import {
   convertProviderResponseToDraft,
   type ProviderTransport,
 } from './geminiProvider.js';
+import {
+  OpenAiFallbackError,
+  OpenAiFallbackTranslationProvider,
+  type OpenAiResponsesTransport,
+} from './openAiFallbackProvider.js';
 import { DurableJobWorker } from './jobWorker.js';
 import { planMediaChunks, probeMediaFile } from './mediaExtractor.js';
 import { runScout2IndependentReview } from '../shared/scoutPipeline.js';
@@ -41,6 +46,10 @@ export interface ServerOptions {
   requestTimeoutMs?: number;
   maxUploadBytes?: number;
   customProviderTransport?: ProviderTransport;
+  openAiApiKey?: string;
+  openAiFallbackModel?: string;
+  openAiDefaultCapUsd?: number;
+  customOpenAiTransport?: OpenAiResponsesTransport;
   autoStartWorker?: boolean;
   testChunkDelayMs?: number;
 }
@@ -96,6 +105,63 @@ const ProbeUrlBodySchema = z.object({
   url: z.string().url(),
 });
 
+const OpenAiCapBodySchema = z.object({
+  capUsd: z.number().finite().min(0).max(100),
+});
+
+const OpenAiTranslateBodySchema = z.object({
+  sourceLanguage: z.string().min(1).max(64),
+  targetLanguage: z.string().min(1).max(64),
+  capUsd: z.number().finite().min(0).max(100).optional(),
+  lines: z
+    .array(
+      z.object({
+        id: z.string().min(1),
+        sourceText: z.string().min(1),
+        startTimeMs: z.number().int().nonnegative().optional(),
+        endTimeMs: z.number().int().nonnegative().optional(),
+      }),
+    )
+    .min(1)
+    .max(50),
+  glossary: z
+    .array(
+      z.object({
+        term: z.string(),
+        translation: z.string(),
+        note: z.string().optional(),
+      }),
+    )
+    .default([]),
+  priorContextLines: z
+    .array(
+      z.object({
+        sourceText: z.string(),
+        translatedText: z.string().optional(),
+      }),
+    )
+    .default([]),
+});
+
+function formatSpendSnapshot(
+  ledger: ReturnType<DurableJobDatabase['getOpenAiLedger']>,
+  configured: boolean,
+  model: string,
+) {
+  const remainingUsd = Math.max(0, ledger.capUsd - ledger.spentUsd);
+  return {
+    configured,
+    model,
+    capUsd: Number(ledger.capUsd.toFixed(6)),
+    spentUsd: Number(ledger.spentUsd.toFixed(6)),
+    remainingUsd: Number(remainingUsd.toFixed(6)),
+    requestCount: ledger.requestCount,
+    inputTokensTotal: ledger.inputTokensTotal,
+    outputTokensTotal: ledger.outputTokensTotal,
+    capReached: ledger.capUsd <= 0 || ledger.spentUsd >= ledger.capUsd - 1e-9,
+  };
+}
+
 export async function createServer(options: ServerOptions = {}): Promise<ServerHandle> {
   const dbPath =
     options.dbPath ??
@@ -115,15 +181,30 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
   const maxUploadBytes =
     options.maxUploadBytes ?? Number(process.env.MAX_UPLOAD_MB ?? 250) * 1024 * 1024;
 
+  const openAiApiKey = options.openAiApiKey ?? process.env.OPENAI_API_KEY ?? '';
+  const openAiModel = options.openAiFallbackModel ?? process.env.OPENAI_FALLBACK_MODEL ?? 'gpt-4o-mini';
+  const rawDefaultOpenAiCap =
+    options.openAiDefaultCapUsd ?? Number(process.env.OPENAI_DEFAULT_SPENDING_CAP_USD ?? 2.0);
+  const openAiDefaultCapUsd =
+    Number.isFinite(rawDefaultOpenAiCap) && rawDefaultOpenAiCap >= 0
+      ? Math.min(100, rawDefaultOpenAiCap)
+      : 2.0;
+
   await fsp.mkdir(uploadDir, { recursive: true });
 
-  const db = new DurableJobDatabase(dbPath);
+  const db = new DurableJobDatabase(dbPath, { defaultOpenAiCapUsd: openAiDefaultCapUsd });
   const provider = new GeminiDialogueProvider({
     apiKey: geminiApiKey,
     scout1Model,
     scout2Model,
     requestTimeoutMs: options.requestTimeoutMs ?? 20_000,
     customTransport: options.customProviderTransport,
+  });
+  const openAiProvider = new OpenAiFallbackTranslationProvider({
+    apiKey: openAiApiKey,
+    model: openAiModel,
+    requestTimeoutMs: options.requestTimeoutMs ?? 25_000,
+    customTransport: options.customOpenAiTransport,
   });
 
   const policy = new PolicyCoordinator(db, {
@@ -396,6 +477,161 @@ export async function createServer(options: ServerOptions = {}): Promise<ServerH
       }
       return reply.code(500).send({
         code: 'INTERNAL_ERROR',
+        error: err instanceof Error ? err.message : 'Unexpected server error',
+      });
+    } finally {
+      policy.releaseAbortController(reqKey);
+    }
+  });
+
+  // Opt-in OpenAI subtitle fallback status (authenticated; never exposes server API keys)
+  app.get('/api/ai/openai-fallback/status', async (req, reply) => {
+    const tokenHeader =
+      req.headers.authorization ??
+      (typeof req.headers['x-dialoguelens-token'] === 'string'
+        ? req.headers['x-dialoguelens-token']
+        : undefined);
+    const auth = policy.verifyOwnerToken(tokenHeader);
+    if (!auth.ok) {
+      return reply.code(401).send({ code: 'unauthorized', error: 'Unauthorized API token.' });
+    }
+    const ledger = db.getOpenAiLedger();
+    return formatSpendSnapshot(ledger, openAiProvider.isConfigured(), openAiProvider.model);
+  });
+
+  // Update server-enforced USD spending cap for opt-in OpenAI subtitle fallback
+  app.post('/api/ai/openai-fallback/cap', async (req, reply) => {
+    const tokenHeader =
+      req.headers.authorization ??
+      (typeof req.headers['x-dialoguelens-token'] === 'string'
+        ? req.headers['x-dialoguelens-token']
+        : undefined);
+    const auth = policy.verifyOwnerToken(tokenHeader);
+    if (!auth.ok) {
+      return reply.code(401).send({ code: 'unauthorized', error: 'Unauthorized API token.' });
+    }
+    const parsed = OpenAiCapBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        code: 'invalid_cap',
+        error: 'Spending cap must be a finite USD amount between 0 and 100.',
+      });
+    }
+    const updated = db.setOpenAiSpendingCap(parsed.data.capUsd);
+    return {
+      acknowledged: true,
+      ...formatSpendSnapshot(updated, openAiProvider.isConfigured(), openAiProvider.model),
+    };
+  });
+
+  // Translate unfinished subtitle lines via OpenAI Responses API when Gemini quota is exhausted
+  app.post('/api/ai/openai-fallback/translate', async (req, reply) => {
+    const tokenHeader =
+      req.headers.authorization ??
+      (typeof req.headers['x-dialoguelens-token'] === 'string'
+        ? req.headers['x-dialoguelens-token']
+        : undefined);
+    const auth = policy.verifyOwnerToken(tokenHeader);
+    if (!auth.ok) {
+      return reply.code(401).send({ code: 'unauthorized', error: 'Unauthorized API token.' });
+    }
+
+    const parsed = OpenAiTranslateBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        code: 'invalid_request',
+        error: 'Invalid subtitle fallback translation payload.',
+        details: parsed.error.issues,
+      });
+    }
+
+    if (!openAiProvider.isConfigured()) {
+      const ledger = db.getOpenAiLedger();
+      return reply.code(503).send({
+        code: 'openai_unconfigured',
+        error: "OpenAI fallback backend isn't configured (OPENAI_API_KEY is unset on the server).",
+        spend: formatSpendSnapshot(ledger, false, openAiProvider.model),
+      });
+    }
+
+    const body = parsed.data;
+    const estCost = openAiProvider.estimateWorstCaseCostUsd({
+      lines: body.lines,
+      sourceLanguage: body.sourceLanguage,
+      targetLanguage: body.targetLanguage,
+      glossary: body.glossary,
+      priorContextLines: body.priorContextLines,
+    });
+
+    const budgetCheck = db.checkOpenAiBudget(estCost, body.capUsd);
+    if (!budgetCheck.allowed) {
+      return reply.code(402).send({
+        code: 'spending_cap_reached',
+        error: `OpenAI fallback spending cap reached ($${budgetCheck.ledger.spentUsd.toFixed(4)} / $${budgetCheck.effectiveCapUsd.toFixed(2)}). Pausing remaining translation and keeping completed captions.`,
+        estimatedCostUsd: Number(estCost.toFixed(6)),
+        spend: formatSpendSnapshot(budgetCheck.ledger, true, openAiProvider.model),
+      });
+    }
+
+    const reqKey = `openai-fallback:${crypto.randomUUID().slice(0, 8)}`;
+    const abortCtrl = policy.registerAbortController(reqKey);
+    try {
+      const result = await openAiProvider.translateLines(
+        {
+          lines: body.lines,
+          sourceLanguage: body.sourceLanguage,
+          targetLanguage: body.targetLanguage,
+          glossary: body.glossary,
+          priorContextLines: body.priorContextLines,
+        },
+        abortCtrl.signal,
+      );
+
+      const timingById = new Map(
+        body.lines.map((l) => [
+          l.id,
+          { startTimeMs: l.startTimeMs, endTimeMs: l.endTimeMs },
+        ]),
+      );
+
+      const updatedLedger = db.recordOpenAiSpend({
+        costUsd: result.actualCostUsd,
+        inputTokens: result.usage.inputTokens,
+        outputTokens: result.usage.outputTokens,
+        detail: `model=${result.modelUsed};lines=${body.lines.length};cost=${result.actualCostUsd.toFixed(6)}`,
+      });
+
+      return {
+        model: result.modelUsed,
+        latencyMs: result.latencyMs,
+        lines: result.lines.map((line) => {
+          const timing = timingById.get(line.id);
+          return {
+            ...line,
+            ...(timing?.startTimeMs !== undefined ? { startTimeMs: timing.startTimeMs } : {}),
+            ...(timing?.endTimeMs !== undefined ? { endTimeMs: timing.endTimeMs } : {}),
+          };
+        }),
+        usage: result.usage,
+        spend: formatSpendSnapshot(updatedLedger, true, openAiProvider.model),
+      };
+    } catch (err) {
+      if (err instanceof OpenAiFallbackError) {
+        const statusCode =
+          err.code === 'CREDENTIALS_UNCONFIGURED'
+            ? 503
+            : err.code === 'TIMEOUT'
+              ? 504
+              : err.code === 'CANCELLED'
+                ? 499
+                : 502;
+        return reply.code(statusCode).send({
+          code: err.code.toLowerCase(),
+          error: err.message,
+        });
+      }
+      return reply.code(500).send({
+        code: 'internal_error',
         error: err instanceof Error ? err.message : 'Unexpected server error',
       });
     } finally {

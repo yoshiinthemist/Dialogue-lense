@@ -15,6 +15,7 @@ import com.example.data.model.isBubbleSpeakerUnknown
 import com.example.domain.analysis.HierarchicalContextEngine
 import com.example.domain.analysis.LiveFaceObservation
 import com.example.domain.analysis.LiveStageFaceTracker
+import com.example.domain.analysis.LookaheadWindowPlanner
 import com.example.domain.analysis.SubtitleTimelineMatcher
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -230,9 +231,10 @@ class BalloonLayoutEngine {
         detectorFrameId: Long = -1L,
     ): List<PlacedBalloon> {
         stabilityDiagnostics.recordLayoutEvaluation()
-        val activeEvents = timelineMatcher.matchActiveEvents(project.dialogueEvents, currentMs)
+        val rawActiveEvents = timelineMatcher.matchActiveEvents(project.dialogueEvents, currentMs)
             // Strict temporal validation: never allow stale dialogue to linger past its end boundary
             .filter { evt -> currentMs <= evt.endTimeMs + 160L }
+        val activeEvents = suppressDuplicateSimultaneousBalloons(rawActiveEvents)
 
         val currentActiveIds = activeEvents.map { it.id }.toSet()
         if (currentActiveIds != lastActiveEventIds) {
@@ -296,7 +298,7 @@ class BalloonLayoutEngine {
                 emptyList()
             }
         }
-        val faceSamples = if (precomputedSamples.isNotEmpty()) {
+        val rawFaceSamples = if (precomputedSamples.isNotEmpty()) {
             // Enhance existing MP4 face track boxes/mouths whenever a matching live ML Kit frame exists
             precomputedSamples.map { (tid, sample) ->
                 val liveMatch = liveConvertedSamples.minByOrNull { (_, live) ->
@@ -318,6 +320,49 @@ class BalloonLayoutEngine {
         } else {
             liveConvertedSamples
         }
+
+        // Detect speaker movement from BOTH cross-frame cache AND recent ML Kit FaceTrack trajectory (currentMs - 400ms)
+        val priorFaceMap = previousFaceBoxesByShot[effectiveSceneKey].orEmpty()
+        val historyFallbackMap = if (priorFaceMap.isEmpty() && currentMs >= 200L) {
+            project.faceTracks
+                .filter { it.shotId == shotId }
+                .mapNotNull { track ->
+                    track.sampleAt((currentMs - 400L).coerceAtLeast(0L))?.let { track.id to it.boundingBox }
+                }
+                .toMap()
+        } else {
+            emptyMap()
+        }
+        val effectivePrevFaces = if (priorFaceMap.isNotEmpty()) priorFaceMap else historyFallbackMap
+
+        // Stabilize face bounding boxes against 6fps ML Kit micro-jitter for bubble body placement,
+        // while keeping raw mouthPoint & headYawDeg untouched so pointer tail tracking remains exact.
+        val faceSamples = rawFaceSamples.map { (trackKey, sample) ->
+            val prevBox = effectivePrevFaces[trackKey] ?: effectivePrevFaces.values.minByOrNull { prev ->
+                hypot(
+                    (prev.centerX - sample.boundingBox.centerX).toDouble(),
+                    (prev.centerY - sample.boundingBox.centerY).toDouble(),
+                )
+            }?.takeIf { prev ->
+                hypot(
+                    (prev.centerX - sample.boundingBox.centerX).toDouble(),
+                    (prev.centerY - sample.boundingBox.centerY).toDouble(),
+                ) <= 0.08
+            }
+            val box = sample.boundingBox
+            val stabilizedBox = if (prevBox != null &&
+                abs(box.centerX - prevBox.centerX) < 0.022f &&
+                abs(box.centerY - prevBox.centerY) < 0.022f &&
+                abs(box.width - prevBox.width) < 0.025f &&
+                abs(box.height - prevBox.height) < 0.025f
+            ) {
+                prevBox
+            } else {
+                box
+            }
+            trackKey to if (stabilizedBox === box) sample else sample.copy(boundingBox = stabilizedBox)
+        }
+
         val faceBoxes = faceSamples.map { it.first to it.second.boundingBox }
         val faceExclusionZones = faceBoxes.map { it.second.expand(0.045f, 0.038f) }
         val bodyExclusionZones = faceBoxes.map { deriveSpeakerSilhouetteZone(it.second) }
@@ -333,19 +378,6 @@ class BalloonLayoutEngine {
         val results = mutableListOf<PlacedBalloon>()
         var offScreenCount = 0
 
-        // Detect speaker movement from BOTH cross-frame cache AND recent ML Kit FaceTrack trajectory (currentMs - 400ms)
-        val priorFaceMap = previousFaceBoxesByShot[effectiveSceneKey].orEmpty()
-        val historyFallbackMap = if (priorFaceMap.isEmpty() && currentMs >= 200L) {
-            project.faceTracks
-                .filter { it.shotId == shotId }
-                .mapNotNull { track ->
-                    track.sampleAt((currentMs - 400L).coerceAtLeast(0L))?.let { track.id to it.boundingBox }
-                }
-                .toMap()
-        } else {
-            emptyMap()
-        }
-        val effectivePrevFaces = if (priorFaceMap.isNotEmpty()) priorFaceMap else historyFallbackMap
         val (mlKitMoved, mlKitDelta) = DeadSpaceHeatmapAnalyzer.detectSpeakerMovement(
             currentFaces = faceBoxes,
             previousFacesByKey = effectivePrevFaces,
@@ -949,9 +981,9 @@ class BalloonLayoutEngine {
                     scoreCommitted = { prevPt -> scoreScoutCandidate(prevPt) },
                     isCriticallyInvalid = { prevPt ->
                         val r = centeredRect(prevPt.x, prevPt.y, scoutEstWidth, scoutEstHeight)
-                        r.intersectionArea(synthFaceBox) > 0.002f ||
-                            bystanderAvoidBoxes.any { r.intersectionArea(it) > 0.002f } ||
-                            occupiedBalloonRects.any { r.intersectionArea(it) > 0.002f }
+                        r.intersectionArea(synthFaceBox) > 0.010f ||
+                            bystanderAvoidBoxes.any { r.intersectionArea(it) > 0.010f } ||
+                            occupiedBalloonRects.any { r.intersectionArea(it) > 0.006f }
                     },
                     currentMs = currentMs,
                     styleSettings = styleSettings,
@@ -1112,7 +1144,7 @@ class BalloonLayoutEngine {
             val allObstacles = allSceneObstacles + occupiedBalloonRects + event.avoidBoxes
             val matchedTrackKey = matchedPair.first
             val bystanderFaces = faceSamples
-                .filter { it.first != (matchedTrackKey ?: event.faceTrackId) }
+                .filter { it.first != matchedTrackKey }
                 .map { it.second.boundingBox.expand(0.015f, 0.015f) } + event.avoidBoxes
             val mouthRefPoint = computeMouthPoint(matchedSample)
             val preferredDeadCenter = deadSpaceAnchorCenter(event.preferredDeadSpaceZone, estWidth * 0.5f, estHeight * 0.5f)
@@ -1221,9 +1253,9 @@ class BalloonLayoutEngine {
                 scoreCommitted = { prevPt -> scoreLiveCandidate(prevPt) },
                 isCriticallyInvalid = { prevPt ->
                     val r = centeredRect(prevPt.x, prevPt.y, estWidth, estHeight)
-                    faceExclusionZones.any { r.intersectionArea(it) > 0.002f } ||
-                        lipCorridorZones.any { r.intersectionArea(it) > 0.002f } ||
-                        occupiedBalloonRects.any { r.intersectionArea(it) > 0.002f }
+                    faceExclusionZones.any { r.intersectionArea(it) > 0.010f } ||
+                        lipCorridorZones.any { r.intersectionArea(it) > 0.010f } ||
+                        occupiedBalloonRects.any { r.intersectionArea(it) > 0.006f }
                 },
                 currentMs = currentMs,
                 styleSettings = styleSettings,
@@ -1498,9 +1530,9 @@ class BalloonLayoutEngine {
         val criticalInvalid = isCriticallyInvalid(existing.center)
         val sens = styleSettings.movementSensitivity.coerceIn(0f, 1f)
         val deadzone = when {
-            styleSettings.reducedMotion -> 0.055f
-            forceResponsiveTracking -> (0.022f - sens * 0.010f).coerceAtLeast(0.012f)
-            else -> (0.048f - sens * 0.022f).coerceIn(0.024f, 0.050f)
+            styleSettings.reducedMotion -> 0.110f
+            forceResponsiveTracking -> (0.035f - sens * 0.015f).coerceAtLeast(0.018f)
+            else -> (0.095f - sens * 0.045f).coerceIn(0.045f, 0.105f)
         }
 
         // 1. Dead-zone: ignore minor sub-threshold drift when current position is valid
@@ -1509,12 +1541,30 @@ class BalloonLayoutEngine {
         }
 
         val elapsedSinceRelocation = abs(currentMs - existing.lastRelocationMs)
-        val cooldownMs = if (styleSettings.reducedMotion) 1_000L else 650L
-        val requiredMargin = if (styleSettings.reducedMotion) 32f else 24f
+        val cooldownMs = if (styleSettings.reducedMotion) {
+            1_600L
+        } else {
+            (1_350L - (sens * 450L).toLong()).coerceIn(850L, 1_500L)
+        }
+        val gentleCooldownMs = if (styleSettings.reducedMotion) {
+            1_600L
+        } else {
+            (900L - (sens * 320L).toLong()).coerceIn(550L, 1_000L)
+        }
+        val requiredMargin = if (styleSettings.reducedMotion) {
+            40f
+        } else {
+            (34f - sens * 10f).coerceIn(22f, 38f)
+        }
+        val gentleMargin = if (styleSettings.reducedMotion) {
+            28f
+        } else {
+            (14f - sens * 6f).coerceIn(7f, 16f)
+        }
 
         // 2. Gentle-drift vs major corner-relocation hysteresis:
         //    - Small-to-moderate continuous speaker motion (< 0.16f) glides gently alongside the speaker
-        //      once beyond the dead-zone, while still honoring the A-B-A bounce guard.
+        //      once beyond the dead-zone, while honoring cooldown, margin, and A-B-A bounce guard.
         //    - Large cross-frame relocations (>= 0.16f) require clear score improvement AND cooldown.
         val isGentleLocalFollow = !styleSettings.reducedMotion && displacement in deadzone..0.16f
         if (!criticalInvalid) {
@@ -1527,8 +1577,13 @@ class BalloonLayoutEngine {
                 if (elapsedSinceRelocation < cooldownMs && !forceResponsiveTracking) {
                     return existing.center
                 }
-            } else if (improvement < 3.5f) {
-                return existing.center
+            } else {
+                if (improvement < gentleMargin && !forceResponsiveTracking) {
+                    return existing.center
+                }
+                if (elapsedSinceRelocation < gentleCooldownMs && !forceResponsiveTracking) {
+                    return existing.center
+                }
             }
             // 4. A-B-A bounce blocker: never jump back to the previous anchor A inside 1.4s
             val prevAnchor = existing.previousCenter
@@ -1561,7 +1616,7 @@ class BalloonLayoutEngine {
             (smoothedRaw.x - existing.center.x).toDouble(),
             (smoothedRaw.y - existing.center.y).toDouble(),
         ).toFloat()
-        val maxStep = if (criticalInvalid || styleSettings.reducedMotion) 0.18f else 0.036f
+        val maxStep = if (criticalInvalid || styleSettings.reducedMotion) 0.18f else 0.022f
         val smoothed = if (rawStepDist > maxStep && rawStepDist > 1e-4f) {
             val ratio = maxStep / rawStepDist
             val clamped = NormalizedPoint(
@@ -1601,8 +1656,8 @@ class BalloonLayoutEngine {
             )
             committedBodies[eventId] = existing.copy(
                 center = smoothed,
-                previousCenter = if (actualMove >= 0.03f) existing.center else existing.previousCenter,
-                lastRelocationMs = if (actualMove >= 0.03f) currentMs else existing.lastRelocationMs,
+                previousCenter = existing.center,
+                lastRelocationMs = currentMs,
                 lastScore = candidateScore,
                 lastDetectorFrameId = if (detectorFrameId >= 0L) detectorFrameId else existing.lastDetectorFrameId,
                 lastWidth = if (rectWidth > 0f) rectWidth else existing.lastWidth,
@@ -1695,13 +1750,13 @@ class BalloonLayoutEngine {
             (target.x - previousPoint.x).toDouble(),
             (target.y - previousPoint.y).toDouble(),
         ).toFloat()
-        val baseDeadzone = 0.024f - (sens * 0.018f)
-        val deadzone = if (forceResponsiveEdgeTracking) (baseDeadzone * 0.35f).coerceAtLeast(0.003f) else baseDeadzone
+        val baseDeadzone = 0.036f - (sens * 0.020f)
+        val deadzone = if (forceResponsiveEdgeTracking) (baseDeadzone * 0.35f).coerceAtLeast(0.005f) else baseDeadzone
         if (deltaDist < deadzone) {
             return previousPoint
         }
 
-        val baseAlpha = 0.14f + (sens * 0.24f)
+        val baseAlpha = 0.09f + (sens * 0.14f)
         val alpha = if (forceResponsiveEdgeTracking) (baseAlpha + 0.24f).coerceAtMost(0.68f) else baseAlpha
         val smoothed = NormalizedPoint(
             x = previousPoint.x + (target.x - previousPoint.x) * alpha,
@@ -1709,6 +1764,55 @@ class BalloonLayoutEngine {
         )
         smoothedPositions[eventId] = smoothed
         return smoothed
+    }
+
+    /**
+     * Render-time safety filter preventing duplicate simultaneous SPOKEN speech bubbles for the
+     * same speaker/utterance (even on pre-cached or cross-pass projects) while preserving genuine
+     * multi-speaker simultaneous lines and sound descriptions.
+     */
+    internal fun suppressDuplicateSimultaneousBalloons(
+        activeEvents: List<DialogueEvent>,
+    ): List<DialogueEvent> {
+        if (activeEvents.size <= 1) return activeEvents
+        val ranked = activeEvents.sortedWith(
+            compareByDescending<DialogueEvent> { it.lockedByUser }
+                .thenByDescending { !it.needsTranslation && it.translatedText.isNotBlank() }
+                .thenByDescending {
+                    val t = it.translatedText.trim()
+                    t.isNotEmpty() && !t.endsWith("...") && !t.endsWith("…")
+                }
+                .thenByDescending { it.speakerConfidence }
+                .thenByDescending { it.translatedText.ifBlank { it.sourceText }.length }
+                .thenBy { it.startTimeMs }
+                .thenBy { it.id }
+        )
+        val kept = mutableListOf<DialogueEvent>()
+        for (candidate in ranked) {
+            val isDuplicate = kept.any { existing ->
+                if ((existing.dialogueType == DialogueType.SOUND_DESCRIPTION) !=
+                    (candidate.dialogueType == DialogueType.SOUND_DESCRIPTION)
+                ) {
+                    return@any false
+                }
+                if (LookaheadWindowPlanner.areDuplicateUtterances(existing, candidate)) {
+                    return@any true
+                }
+                val aSpk = existing.speakerId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("UNCERTAIN", ignoreCase = true) }
+                val bSpk = candidate.speakerId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("UNCERTAIN", ignoreCase = true) }
+                existing.dialogueType == DialogueType.SPOKEN &&
+                    candidate.dialogueType == DialogueType.SPOKEN &&
+                    aSpk != null &&
+                    bSpk != null &&
+                    aSpk.equals(bSpk, ignoreCase = true) &&
+                    LookaheadWindowPlanner.temporalOverlapRatio(existing, candidate) >= 0.40f
+            }
+            if (!isDuplicate) {
+                kept.add(candidate)
+            }
+        }
+        val keptIds = kept.map { it.id }.toSet()
+        return activeEvents.filter { it.id in keptIds }
     }
 
     companion object {

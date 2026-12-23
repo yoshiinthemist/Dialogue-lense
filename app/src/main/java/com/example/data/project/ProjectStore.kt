@@ -82,7 +82,20 @@ class ProjectStore(private val context: Context) {
         val GLOSSARY_MEMORY = stringPreferencesKey("series_glossary_memory_json")
         val QUOTA_SAVER_MODE = stringPreferencesKey("quota_saver_mode")
         val HAS_COMPLETED_ONBOARDING = booleanPreferencesKey("has_completed_onboarding_v2")
+        val OPENAI_FALLBACK_ENABLED = booleanPreferencesKey("openai_fallback_enabled_v1")
+        val OPENAI_BACKEND_URL = stringPreferencesKey("openai_backend_url_v1")
+        val OPENAI_SPENDING_CAP_USD = floatPreferencesKey("openai_spending_cap_usd_v1")
+        val OPENAI_FALLBACK_EXPLICIT_OVERRIDE = booleanPreferencesKey("openai_fallback_explicit_override_v1")
+        val OPENAI_LOCAL_SPENT_USD = floatPreferencesKey("openai_local_spent_usd_v1")
     }
+
+    data class OpenAiFallbackPreferences(
+        val enabled: Boolean = false,
+        val backendUrl: String = "",
+        val spendingCapUsd: Float = 2.0f,
+        val hasExplicitOverride: Boolean = false,
+        val localSpentUsd: Double = 0.0,
+    )
 
     private val defaultStyle = BalloonStyleSettings()
 
@@ -140,9 +153,50 @@ class ProjectStore(private val context: Context) {
         prefs[Keys.HAS_COMPLETED_ONBOARDING] ?: false
     }
 
+    val openAiFallbackPreferencesFlow: Flow<OpenAiFallbackPreferences> = context.settingsDataStore.data.map { prefs ->
+        val cleanUrl = (prefs[Keys.OPENAI_BACKEND_URL] ?: "").trim()
+        val rawCap = prefs[Keys.OPENAI_SPENDING_CAP_USD] ?: 2.0f
+        val safeCap = if (rawCap.isFinite()) rawCap.coerceIn(0f, 100f) else 2.0f
+        val rawEnabled = prefs[Keys.OPENAI_FALLBACK_ENABLED] ?: false
+        val explicitOverride = prefs[Keys.OPENAI_FALLBACK_EXPLICIT_OVERRIDE] ?: false
+        val rawSpent = prefs[Keys.OPENAI_LOCAL_SPENT_USD] ?: 0f
+        val safeSpent = if (rawSpent.isFinite() && rawSpent >= 0f) rawSpent.toDouble() else 0.0
+        OpenAiFallbackPreferences(
+            enabled = rawEnabled,
+            backendUrl = cleanUrl,
+            spendingCapUsd = safeCap,
+            hasExplicitOverride = explicitOverride,
+            localSpentUsd = safeSpent,
+        )
+    }
+
     suspend fun saveOnboardingCompleted(completed: Boolean) {
         context.settingsDataStore.edit { prefs ->
             prefs[Keys.HAS_COMPLETED_ONBOARDING] = completed
+        }
+    }
+
+    suspend fun saveOpenAiFallbackPreferences(
+        enabled: Boolean,
+        backendUrl: String,
+        spendingCapUsd: Float,
+        explicitOverride: Boolean = true,
+        allowSecretWithoutUrl: Boolean = false,
+    ) {
+        val cleanUrl = backendUrl.trim()
+        val safeCap = if (spendingCapUsd.isFinite()) spendingCapUsd.coerceIn(0f, 100f) else 2.0f
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.OPENAI_BACKEND_URL] = cleanUrl
+            prefs[Keys.OPENAI_SPENDING_CAP_USD] = safeCap
+            prefs[Keys.OPENAI_FALLBACK_ENABLED] = enabled && (cleanUrl.isNotBlank() || allowSecretWithoutUrl)
+            prefs[Keys.OPENAI_FALLBACK_EXPLICIT_OVERRIDE] = explicitOverride
+        }
+    }
+
+    suspend fun saveLocalOpenAiSpentUsd(spentUsd: Double) {
+        val safeSpent = if (spentUsd.isFinite() && spentUsd >= 0.0) spentUsd.toFloat() else 0f
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.OPENAI_LOCAL_SPENT_USD] = safeSpent
         }
     }
 

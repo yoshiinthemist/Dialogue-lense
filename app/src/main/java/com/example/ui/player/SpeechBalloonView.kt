@@ -28,7 +28,7 @@ import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.HelpOutline
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.RecordVoiceOver
@@ -212,10 +212,10 @@ fun SpeechBalloonView(
             placed.isAmbiguousFallback -> (stageWidthDp * 0.84f).coerceIn(220f, 400f)
         else -> (stageWidthDp * 0.56f).coerceIn(170f, 268f)
     }
-    val maxBubbleWidthDp = idealContentWidthDp
+    val rawMaxBubbleWidthDp = idealContentWidthDp
         .coerceIn(minCapDp, maxCapDp)
         .coerceAtMost((stageWidthDp - 16f).coerceAtLeast(140f))
-        .dp
+    val maxBubbleWidthDp = (((rawMaxBubbleWidthDp / 4f).toInt()) * 4).coerceAtLeast(120).dp
 
     val actualW = if (measuredSize.width > 0) measuredSize.width.toFloat() else (placed.rect.width * containerWidthPx)
     val actualH = if (measuredSize.height > 0) measuredSize.height.toFloat() else (placed.rect.height * containerHeightPx)
@@ -238,10 +238,37 @@ fun SpeechBalloonView(
     // expands symmetrically around the committed center with ZERO A->B->A lurch or bounce.
     var hasInitializedBodyOffset by remember(stableKey) { mutableStateOf(false) }
     val isDraggingNow = dragOffsetXPx != 0f || dragOffsetYPx != 0f
-    val targetBodyCenter = Offset(
+    val rawBodyCenter = Offset(
         x = bubbleLeftPx + actualW * 0.5f,
         y = bubbleTopPx + actualH * 0.5f,
     )
+    val bodyDeadbandPx = if (style.reducedMotion) 0f else (4f * density)
+    val settledBodyCenterRef = remember(stableKey) {
+        androidx.compose.ui.node.Ref<Offset>().apply { value = rawBodyCenter }
+    }
+    val targetBodyCenter = remember(
+        rawBodyCenter,
+        measuredSize,
+        isDraggingNow,
+        style.reducedMotion,
+        hasInitializedBodyOffset,
+    ) {
+        val currentSettled = settledBodyCenterRef.value ?: rawBodyCenter
+        val dx = rawBodyCenter.x - currentSettled.x
+        val dy = rawBodyCenter.y - currentSettled.y
+        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+        val shouldAccept = !hasInitializedBodyOffset ||
+            measuredSize == IntSize.Zero ||
+            isDraggingNow ||
+            style.reducedMotion ||
+            dist >= bodyDeadbandPx
+        if (shouldAccept) {
+            settledBodyCenterRef.value = rawBodyCenter
+            rawBodyCenter
+        } else {
+            currentSettled
+        }
+    }
     val animatedBodyCenter by animateOffsetAsState(
         targetValue = targetBodyCenter,
         animationSpec = if (
@@ -293,7 +320,7 @@ fun SpeechBalloonView(
             val normW = (actualW / containerWidthPx).coerceIn(0.06f, 0.88f)
             val normH = (actualH / containerHeightPx).coerceIn(0.04f, 0.48f)
             val prev = lastReportedNormSize
-            if (prev == null || abs(prev.first - normW) >= 0.025f || abs(prev.second - normH) >= 0.025f) {
+            if (prev == null || abs(prev.first - normW) >= 0.045f || abs(prev.second - normH) >= 0.045f) {
                 lastReportedNormSize = normW to normH
                 onMeasuredNormalizedSize(normW, normH)
             }
@@ -610,10 +637,13 @@ private fun UnifiedBalloonBody(
                     event.dialogueType == DialogueType.INTERNAL_MONOLOGUE ->
                         buildThoughtCloudPath(bodyRect)
                     else -> {
-                        val elasticCapPx = minOf(
-                            if (isCinemaSubtle) 200.dp.toPx() else 215.dp.toPx(),
-                            if (containerWidthPx > 0f) containerWidthPx * 0.58f else Float.MAX_VALUE,
-                        )
+                        val smallTriangleMaxReachPx = 12.dp.toPx()
+                        val smallTriangleMinReachPx = 9.dp.toPx()
+                        val smallTriangleHalfThroatPx = when {
+                            isManga -> 6.dp.toPx()
+                            isCinemaSubtle -> 5.2.dp.toPx()
+                            else -> 5.dp.toPx()
+                        }
                         buildPointedSpeechPath(
                             bodyRect = bodyRect,
                             showPointerTail = showPointerTail,
@@ -623,17 +653,14 @@ private fun UnifiedBalloonBody(
                             isManga = isManga,
                             isCinemaSubtle = isCinemaSubtle,
                             mouthClearancePx = 11.dp.toPx(),
-                            maxTailReachPx = elasticCapPx,
-                            minTailReachPx = 13.dp.toPx(),
+                            maxTailReachPx = smallTriangleMaxReachPx,
+                            minTailReachPx = smallTriangleMinReachPx,
+                            halfThroatOverridePx = smallTriangleHalfThroatPx,
                         )
                     }
                 }
 
                 val drawContourPath = if (isHighEnergyShout) {
-                    val shoutElasticCapPx = minOf(
-                        205.dp.toPx(),
-                        if (containerWidthPx > 0f) containerWidthPx * 0.56f else Float.MAX_VALUE,
-                    )
                     buildJitteredShoutPath(
                         bodyRect = bodyRect,
                         showPointerTail = showPointerTail,
@@ -642,8 +669,8 @@ private fun UnifiedBalloonBody(
                         spikeAmplitudePx = (if (isManga) 3.4.dp else 2.2.dp).toPx(),
                         jitterPhase = jitterPhase,
                         mouthClearancePx = 11.dp.toPx(),
-                        maxTailReachPx = shoutElasticCapPx,
-                        minTailReachPx = 13.dp.toPx(),
+                        maxTailReachPx = 12.dp.toPx(),
+                        minTailReachPx = 9.dp.toPx(),
                     )
                 } else {
                     bubblePath
@@ -1010,10 +1037,9 @@ internal fun computePerimeterTailGeometry(
 
 /**
  * Builds a unified editorial speech balloon path with a continuous 360-degree border-gliding
- * curved comic tail. Because the tail throat is carved open directly inside the single contour,
- * the bubble's interior space bleeds seamlessly into the rotating tail with zero dividing seam.
+ * small triangle pointer aimed toward the speaker while keeping the remaining line stretch invisible.
  */
-private fun buildPointedSpeechPath(
+internal fun buildPointedSpeechPath(
     bodyRect: Rect,
     showPointerTail: Boolean,
     aimAngleRad: Float,
@@ -1024,6 +1050,7 @@ private fun buildPointedSpeechPath(
     mouthClearancePx: Float,
     maxTailReachPx: Float,
     minTailReachPx: Float,
+    halfThroatOverridePx: Float? = null,
 ): Path {
     val w = bodyRect.width
     val h = bodyRect.height
@@ -1039,7 +1066,7 @@ private fun buildPointedSpeechPath(
         (target.x - bodyRect.center.x).toDouble(),
         (target.y - bodyRect.center.y).toDouble(),
     ).toFloat().coerceAtLeast(1f)
-    val halfThroatPx = when {
+    val halfThroatPx = halfThroatOverridePx ?: when {
         isManga -> (minOf(w, h) * 0.19f).coerceIn(7.5f, 13.5f)
         isCinemaSubtle -> (minOf(w, h) * 0.16f).coerceIn(6.5f, 11.5f)
         else -> (minOf(w, h) * 0.15f).coerceIn(6.0f, 10.5f)
@@ -1066,26 +1093,18 @@ private fun buildPointedSpeechPath(
             val pt = sampleRoundedRectPerimeter(bodyRect, geom.cornerRadius, s).point
             lineTo(pt.x, pt.y)
         }
-        // Open-throat curved comic tail sweeping smoothly toward the speaker's mouth
-        cubicTo(
-            geom.outerCtrl1.x, geom.outerCtrl1.y,
-            geom.outerCtrl2.x, geom.outerCtrl2.y,
-            geom.tipPoint.x, geom.tipPoint.y,
-        )
-        cubicTo(
-            geom.innerCtrl1.x, geom.innerCtrl1.y,
-            geom.innerCtrl2.x, geom.innerCtrl2.y,
-            geom.throatEndPoint.x, geom.throatEndPoint.y,
-        )
+        // Small directional triangle pointer only; the remaining stretch toward the speaker is invisible
+        lineTo(geom.tipPoint.x, geom.tipPoint.y)
+        lineTo(geom.throatEndPoint.x, geom.throatEndPoint.y)
         close()
     }
 }
 
 /**
  * Builds a high-energy manga burst / jittered speech outline for shouted or high-emphasis lines
- * while keeping the interior readable and gliding the tail continuously toward [target].
+ * with only a small triangle pointer aimed toward [target].
  */
-private fun buildJitteredShoutPath(
+internal fun buildJitteredShoutPath(
     bodyRect: Rect,
     showPointerTail: Boolean,
     aimAngleRad: Float,
@@ -1119,18 +1138,23 @@ private fun buildJitteredShoutPath(
         null
     }
 
+    val closestTailStep = if (tailTip != null && !tailAngle.isNaN()) {
+        (0 until steps).minByOrNull { i ->
+            val angle = (i.toFloat() / steps.toFloat()) * (2f * PI).toFloat()
+            abs(shortestAngularDeltaRad(angle, tailAngle))
+        }
+    } else {
+        null
+    }
+
     return Path().apply {
         for (i in 0 until steps) {
-            val angle = (i.toFloat() / steps.toFloat()) * (2f * PI).toFloat()
-            var angDiff = if (!tailAngle.isNaN()) abs(shortestAngularDeltaRad(angle, tailAngle)) else Float.MAX_VALUE
-
-            if (tailTip != null && angDiff < 0.20f) {
-                if (angDiff < 0.08f) {
-                    lineTo(tailTip.x, tailTip.y)
-                    continue
-                }
+            if (tailTip != null && i == closestTailStep) {
+                if (i == 0) moveTo(tailTip.x, tailTip.y) else lineTo(tailTip.x, tailTip.y)
+                continue
             }
 
+            val angle = (i.toFloat() / steps.toFloat()) * (2f * PI).toFloat()
             val isSpike = i % 2 == 0
             val phasePulse = 0.72f + 0.28f * sin(jitterPhase + i * 1.9f)
             val radialDelta = if (isSpike) spikeAmplitudePx * phasePulse else -spikeAmplitudePx * 0.38f * phasePulse
@@ -1237,7 +1261,7 @@ private fun BalloonContentColumn(
                 when {
                     isUnknownSpeaker && isEditMode -> {
                         Icon(
-                            imageVector = Icons.Filled.HelpOutline,
+                            imageVector = Icons.AutoMirrored.Filled.HelpOutline,
                             contentDescription = "Unknown speaker",
                             tint = UnknownSpeakerGray,
                             modifier = Modifier.size(12.dp),
@@ -1756,13 +1780,14 @@ fun ClassicSubtitleBar(
                     core
                 }
             } else {
-                val showClassicName = placed.speaker != null && when (style.labelMode) {
+                val speaker = placed.speaker
+                val showClassicName = speaker != null && when (style.labelMode) {
                     SpeakerLabelMode.AUTO_FIRST_10 -> placed.speakerLineOrdinal in 1..10
                     SpeakerLabelMode.ALWAYS -> true
                     SpeakerLabelMode.OFF -> false
                 }
                 val spkPrefix = if (showClassicName) {
-                    "${placed.speaker!!.displayName}: "
+                    "${speaker.displayName}: "
                 } else {
                     ""
                 }
