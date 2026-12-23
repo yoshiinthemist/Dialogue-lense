@@ -39,6 +39,7 @@ import com.example.domain.analysis.LiveStageFrameSnapshot
 import com.example.domain.layout.PlacedBalloon
 import com.example.domain.layout.TailDirection
 import com.example.domain.layout.VisualStabilityDiagnostics
+import com.example.domain.playback.UserPlaybackIntent
 import com.example.ui.player.SpeechBalloonView
 import com.example.ui.state.DialogueLensViewModel
 import kotlinx.coroutines.runBlocking
@@ -137,6 +138,84 @@ class DialogueLensViewModelAndRendererIntegrationRobolectricTest {
             isAmbiguousFallback = false,
             isUnknownSpeaker = false,
         )
+    }
+
+    private fun emptyWebProject(resumeMs: Long = 0L): DialogueLensProject {
+        val base = makeProject(id = "web_caption_readiness", subtitleSource = SubtitleSourceKind.BUILT_IN_DEMO)
+        return base.copy(
+            videoSource = base.videoSource.copy(
+                uriString = "https://example.test/watch/neutral-fixture",
+                kind = VideoSourceKind.WEB_STREAM,
+                youtubeVideoId = null,
+            ),
+            lastPlaybackPositionMs = resumeMs,
+        )
+    }
+
+    private val capturedWebTrackJson = """
+        [
+          {"startMs":1000,"endMs":3000,"text":"First test caption."},
+          {"startMs":20000,"endMs":22000,"text":"Second test caption."}
+        ]
+    """.trimIndent()
+
+    @Test
+    fun capturedWebTrackReleasesPendingPlayWithoutRewindingOrClaimingVerifiedSilence() {
+        composeRule.runOnIdle {
+            val vm = DialogueLensViewModel(ApplicationProvider.getApplicationContext<Application>())
+            vm.setQuotaSaverMode(QuotaSaverMode.ZERO_CLOUD)
+            vm.loadProject(emptyWebProject(resumeMs = 12_000L))
+            vm.togglePlayPause()
+            assertTrue("An empty Web project initially waits for caption coverage", vm.uiState.value.readinessSnapshot.isBufferingHoldActive)
+
+            vm.onWebStreamCapturedCaptions(capturedWebTrackJson)
+
+            val state = vm.uiState.value
+            assertEquals(SubtitleSourceKind.EMBEDDED_TRACK, state.project.subtitleSource)
+            assertEquals(2, state.project.dialogueEvents.size)
+            assertFalse("Loaded Web captions must release the stale empty-ledger hold", state.readinessSnapshot.isBufferingHoldActive)
+            assertTrue("The earlier Play request must reach the Web player", state.streamPlayRequest?.second == true)
+            assertEquals("Caption arrival must preserve a resumed position", 12_000L, state.currentTimeMs)
+            assertEquals(CoverageStatus.RELEASED_FALLBACK, vm.coverageStatusAtForTest(2_000L))
+            assertEquals(CoverageStatus.CAPTION_GAP, vm.coverageStatusAtForTest(10_000L))
+            assertFalse("An embedded track is not independent audio verification", state.coverageSummary.isFullyVerified)
+        }
+    }
+
+    @Test
+    fun capturedWebTrackPreservesExplicitPauseAndAllowsTheNextPlay() {
+        composeRule.runOnIdle {
+            val vm = DialogueLensViewModel(ApplicationProvider.getApplicationContext<Application>())
+            vm.setQuotaSaverMode(QuotaSaverMode.ZERO_CLOUD)
+            vm.loadProject(emptyWebProject())
+
+            vm.onWebStreamCapturedCaptions(capturedWebTrackJson)
+
+            val paused = vm.uiState.value
+            assertEquals(UserPlaybackIntent.PAUSE, paused.readinessSnapshot.userIntent)
+            assertFalse("Caption arrival must not override a user Pause", paused.isPlaying)
+            assertTrue("No Play command is issued until requested", paused.streamPlayRequest?.second != true)
+
+            vm.togglePlayPause()
+            assertFalse(vm.uiState.value.readinessSnapshot.isBufferingHoldActive)
+            assertTrue("A subsequent Play must use the registered caption coverage", vm.uiState.value.streamPlayRequest?.second == true)
+        }
+    }
+
+    @Test
+    fun emptyWebTrackDoesNotReleaseAnEmptyProject() {
+        composeRule.runOnIdle {
+            val vm = DialogueLensViewModel(ApplicationProvider.getApplicationContext<Application>())
+            vm.setQuotaSaverMode(QuotaSaverMode.ZERO_CLOUD)
+            vm.loadProject(emptyWebProject())
+            vm.togglePlayPause()
+
+            vm.onWebStreamCapturedCaptions("[]")
+
+            assertTrue(vm.uiState.value.project.dialogueEvents.isEmpty())
+            assertTrue("An empty capture is not a playable caption track", vm.uiState.value.readinessSnapshot.isBufferingHoldActive)
+            assertTrue(vm.uiState.value.streamPlayRequest?.second != true)
+        }
     }
 
     @Test

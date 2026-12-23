@@ -2725,6 +2725,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun onWebStreamCapturedCaptions(rawJson: String) {
+        val sessionToken = activeSessionToken.get()
         val current = _uiState.value.project
         if (current.videoSource.kind != VideoSourceKind.WEB_STREAM) return
         if (current.subtitleSource == SubtitleSourceKind.UPLOADED_FILE) return
@@ -2738,26 +2739,44 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         )
         if (capturedEvents.isEmpty()) return
 
-        lastCapturedWebTrackSignature = rawJson
         viewModelScope.launch {
+            if (!isCurrentSession(sessionToken, current.id)) return@launch
+            val latest = _uiState.value.project
+            if (latest.videoSource.kind != VideoSourceKind.WEB_STREAM ||
+                latest.subtitleSource == SubtitleSourceKind.UPLOADED_FILE ||
+                rawJson == lastCapturedWebTrackSignature
+            ) return@launch
             val (speakers, attributed) = attributionEngine.assignSpeakers(
                 events = capturedEvents,
-                shots = current.shots,
-                faceTracks = current.faceTracks,
-                existingSpeakers = current.speakers,
+                shots = latest.shots,
+                faceTracks = latest.faceTracks,
+                existingSpeakers = latest.speakers,
                 rememberedCharacterColors = _uiState.value.characterColorMemory,
             )
+            // Register the loaded track just like imported/YouTube captions. Displaying cues alone
+            // leaves a fresh Web project's coverage gate empty and can hold Play indefinitely.
+            // Embedded cues remain unverified fallback; uncued spans remain CAPTION_GAP.
+            coverageLedger.markAuthoritativeTrack(
+                durationMs = latest.videoSource.durationMs,
+                events = attributed,
+                source = SubtitleSourceKind.EMBEDDED_TRACK,
+                cuesIndependentlyVerified = false,
+            )
+            lastCapturedWebTrackSignature = rawJson
             updateProject(
-                current.copy(
+                latest.copy(
                     subtitleSource = SubtitleSourceKind.EMBEDDED_TRACK,
                     speakers = speakers,
                     dialogueEvents = attributed,
                 ),
                 banner = "Captured ${attributed.size} web captions — overriding bottom track with balloons",
             )
+            // Re-evaluate readiness through the existing controller so an outstanding Play can
+            // resume while an explicit Pause remains paused.
+            syncCoverageUiState()
             val needsTranslation = !isSameResolvedLanguage(
-                sourceLanguage = current.sourceLanguage,
-                targetLanguage = current.targetLanguage,
+                sourceLanguage = latest.sourceLanguage,
+                targetLanguage = latest.targetLanguage,
                 sampleTexts = attributed.map { it.sourceText },
             )
             if (needsTranslation) {
