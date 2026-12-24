@@ -1,11 +1,13 @@
 package com.example.data.ai
 
 import com.example.data.model.DialogueEvent
+import com.example.data.model.DialogueType
 import com.example.data.model.GlossaryEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -13,6 +15,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToLong
 
 data class OpenAiBackendSpendSnapshot(
     val configured: Boolean = false,
@@ -52,18 +55,43 @@ sealed interface OpenAiFallbackOutcome {
     data class Error(val reason: String) : OpenAiFallbackOutcome
 }
 
+sealed interface OpenAiAudioTranscriptionOutcome {
+    data class Success(
+        val cues: List<AiTranscribedCue>,
+        val model: String,
+        val spend: OpenAiBackendSpendSnapshot,
+        val usedTranslation: Boolean,
+        val detectedLanguageCode: String = "",
+    ) : OpenAiAudioTranscriptionOutcome
+
+    data class Unconfigured(
+        val reason: String,
+        val spend: OpenAiBackendSpendSnapshot? = null,
+    ) : OpenAiAudioTranscriptionOutcome
+
+    data class SpendingCapReached(
+        val reason: String,
+        val spend: OpenAiBackendSpendSnapshot,
+    ) : OpenAiAudioTranscriptionOutcome
+
+    data class Unauthorized(val reason: String) : OpenAiAudioTranscriptionOutcome
+    data class Error(val reason: String) : OpenAiAudioTranscriptionOutcome
+}
+
 /**
- * Fallback translation client supporting:
+ * Fallback translation and audio ASR client supporting:
  * 1. Authenticated user backend URL (`/api/ai/openai-fallback/translate`) when configured, OR
- * 2. Official OpenAI Responses API (`https://api.openai.com/v1/responses`) authenticated via
- *    `BuildConfig.OPENAI_API_KEY` injected from AI Studio Secrets (`.env` / `.env.example`),
- *    strictly spend-capped and used only for unfinished subtitle text lines when Gemini quota is exhausted.
+ * 2. Official OpenAI Responses API (`https://api.openai.com/v1/responses`) and Audio Transcriptions API
+ *    (`https://api.openai.com/v1/audio/transcriptions`) authenticated via `BuildConfig.OPENAI_API_KEY`
+ *    injected from AI Studio Secrets (`.env` / `.env.example`), strictly spend-capped.
  */
 class OpenAiFallbackBackendClient(
     private val httpClient: OkHttpClient = defaultHttpClient(),
     private val secretsApiKeyProvider: () -> String = { "" },
     private val directResponsesEndpoint: String = OFFICIAL_OPENAI_RESPONSES_URL,
     private val directModel: String = DEFAULT_OPENAI_MODEL,
+    private val directTranscriptionsEndpoint: String = OFFICIAL_OPENAI_TRANSCRIPTIONS_URL,
+    private val directTranscriptionModel: String = DEFAULT_OPENAI_TRANSCRIPTION_MODEL,
 ) {
 
     fun hasUsableSecretsKey(): Boolean = isUsableSecret(secretsApiKeyProvider())
@@ -195,6 +223,267 @@ class OpenAiFallbackBackendClient(
             capUsd = capUsd,
             currentSpentUsd = currentSpentUsd,
         )
+    }
+
+    suspend fun transcribeAudioChunk(
+        audioBytes: ByteArray,
+        audioMimeType: String,
+        chunkStartMs: Long,
+        chunkDurationMs: Long,
+        sourceLanguage: String,
+        targetLanguage: String,
+        glossary: List<GlossaryEntry> = emptyList(),
+        priorContextLines: List<String> = emptyList(),
+        capUsd: Double? = null,
+        currentSpentUsd: Double = 0.0,
+    ): OpenAiAudioTranscriptionOutcome = withContext(Dispatchers.IO) {
+        val secretKey = secretsApiKeyProvider().trim()
+        if (!isUsableSecret(secretKey)) {
+            return@withContext OpenAiAudioTranscriptionOutcome.Unconfigured(
+                reason = "Add OPENAI_API_KEY in AI Studio Secrets to enable OpenAI audio transcription fallback."
+            )
+        }
+        if (audioBytes.size < 256) {
+            return@withContext OpenAiAudioTranscriptionOutcome.Error("Audio slice too small to transcribe.")
+        }
+        val effectiveCap = (capUsd?.takeIf { it.isFinite() } ?: 2.0).coerceIn(0.0, 100.0)
+        val safeSpent = if (currentSpentUsd.isFinite() && currentSpentUsd >= 0.0) currentSpentUsd else 0.0
+        val estMinutes = (chunkDurationMs.coerceAtLeast(15_000L) / 60_000.0)
+        val estWhisperCost = estMinutes * WHISPER_USD_PER_MINUTE
+        if (effectiveCap <= 0.0 || safeSpent + estWhisperCost > effectiveCap + 1e-9) {
+            return@withContext OpenAiAudioTranscriptionOutcome.SpendingCapReached(
+                reason = String.format(
+                    java.util.Locale.US,
+                    "OpenAI fallback spending cap ($%.2f) reached. Pausing audio fallback.",
+                    effectiveCap,
+                ),
+                spend = OpenAiBackendSpendSnapshot(
+                    configured = true,
+                    model = directTranscriptionModel,
+                    capUsd = effectiveCap,
+                    spentUsd = safeSpent,
+                    remainingUsd = (effectiveCap - safeSpent).coerceAtLeast(0.0),
+                    capReached = true,
+                    viaSecretsKey = true,
+                ),
+            )
+        }
+
+        val cleanMime = audioMimeType.substringBefore(';').trim().ifBlank { "audio/wav" }
+        val fileExt = audioExtensionForMime(cleanMime)
+        val isoLang = mapLanguageToIso6391(sourceLanguage)
+        val promptHint = buildString {
+            val gTerms = glossary.take(8).mapNotNull { it.term.trim().takeIf { t -> t.isNotEmpty() } }
+            if (gTerms.isNotEmpty()) append(gTerms.joinToString(", "))
+            val tail = priorContextLines.takeLast(2).joinToString(" ").trim()
+            if (tail.isNotEmpty()) {
+                if (isNotEmpty()) append(". ")
+                append(tail.take(120))
+            }
+        }.take(200)
+
+        val multipart = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart(
+                "file",
+                "slice.$fileExt",
+                audioBytes.toRequestBody(cleanMime.toMediaType()),
+            )
+            .addFormDataPart("model", directTranscriptionModel)
+            .addFormDataPart("response_format", "verbose_json")
+            .addFormDataPart("timestamp_granularities[]", "segment")
+            .apply {
+                if (!isoLang.isNullOrBlank()) {
+                    addFormDataPart("language", isoLang)
+                }
+                if (promptHint.isNotBlank()) {
+                    addFormDataPart("prompt", promptHint)
+                }
+            }
+            .build()
+
+        val request = Request.Builder()
+            .url(directTranscriptionsEndpoint)
+            .addHeader("Authorization", "Bearer $secretKey")
+            .post(multipart)
+            .build()
+
+        val rawCues: List<AiTranscribedCue>
+        val detectedLang: String
+        var updatedSpent = safeSpent
+        try {
+            httpClient.newCall(request).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                val root = runCatching { JSONObject(rawBody) }.getOrNull()
+                val apiErr = root?.optJSONObject("error")
+                val errMsg = apiErr?.optString("message", "").orEmpty().trim()
+                val errCode = apiErr?.optString("code", "").orEmpty().trim().lowercase()
+                when (response.code) {
+                    in 200..299 -> {
+                        if (root == null) {
+                            return@withContext OpenAiAudioTranscriptionOutcome.Error(
+                                "OpenAI Whisper returned malformed JSON."
+                            )
+                        }
+                        detectedLang = root.optString("language", "").trim()
+                        val reportedDurSec = root.optDouble(
+                            "duration",
+                            (chunkDurationMs.coerceAtLeast(1_000L) / 1000.0),
+                        ).let { if (it.isFinite() && it > 0.0) it else (chunkDurationMs.coerceAtLeast(1_000L) / 1000.0) }
+                        updatedSpent += (reportedDurSec / 60.0) * WHISPER_USD_PER_MINUTE
+                        rawCues = parseWhisperVerboseSegments(
+                            root = root,
+                            chunkStartMs = chunkStartMs,
+                            chunkDurationMs = chunkDurationMs,
+                        )
+                    }
+                    401, 403 -> return@withContext OpenAiAudioTranscriptionOutcome.Unauthorized(
+                        errMsg.ifBlank { "OpenAI API key in Secrets was rejected (HTTP ${response.code})." }
+                    )
+                    429 -> {
+                        val quotaExhausted = errCode.contains("insufficient_quota") ||
+                            errMsg.contains("quota", ignoreCase = true) ||
+                            errMsg.contains("billing", ignoreCase = true)
+                        return@withContext OpenAiAudioTranscriptionOutcome.Error(
+                            if (quotaExhausted) {
+                                "OpenAI API quota/billing is exhausted for the configured Secrets key."
+                            } else {
+                                errMsg.ifBlank { "OpenAI rate limit exceeded (429)." }
+                            }
+                        )
+                    }
+                    else -> return@withContext OpenAiAudioTranscriptionOutcome.Error(
+                        errMsg.ifBlank { "OpenAI Whisper failed (HTTP ${response.code})." }
+                    )
+                }
+            }
+        } catch (ioe: IOException) {
+            return@withContext OpenAiAudioTranscriptionOutcome.Error(
+                "Could not reach OpenAI Audio API: ${ioe.localizedMessage ?: "network error"}"
+            )
+        } catch (e: Exception) {
+            return@withContext OpenAiAudioTranscriptionOutcome.Error(
+                e.localizedMessage ?: "OpenAI Audio API request failed."
+            )
+        }
+
+        if (rawCues.isEmpty()) {
+            return@withContext OpenAiAudioTranscriptionOutcome.Success(
+                cues = emptyList(),
+                model = directTranscriptionModel,
+                spend = OpenAiBackendSpendSnapshot(
+                    configured = true,
+                    model = directTranscriptionModel,
+                    capUsd = effectiveCap,
+                    spentUsd = updatedSpent,
+                    remainingUsd = (effectiveCap - updatedSpent).coerceAtLeast(0.0),
+                    requestCount = 1,
+                    capReached = updatedSpent >= effectiveCap - 1e-9,
+                    viaSecretsKey = true,
+                ),
+                usedTranslation = false,
+                detectedLanguageCode = detectedLang,
+            )
+        }
+
+        val targetIso = mapLanguageToIso6391(targetLanguage)
+        val sameLanguage = !targetIso.isNullOrBlank() && (
+            targetIso.equals(detectedLang, ignoreCase = true) ||
+                targetIso.equals(isoLang, ignoreCase = true) ||
+                targetIso.equals(mapLanguageToIso6391(detectedLang), ignoreCase = true)
+            )
+
+        if (sameLanguage) {
+            val localized = rawCues.map { c -> c.copy(naturalTranslation = c.sourceText) }
+            return@withContext OpenAiAudioTranscriptionOutcome.Success(
+                cues = localized,
+                model = directTranscriptionModel,
+                spend = OpenAiBackendSpendSnapshot(
+                    configured = true,
+                    model = directTranscriptionModel,
+                    capUsd = effectiveCap,
+                    spentUsd = updatedSpent,
+                    remainingUsd = (effectiveCap - updatedSpent).coerceAtLeast(0.0),
+                    requestCount = 1,
+                    capReached = updatedSpent >= effectiveCap - 1e-9,
+                    viaSecretsKey = true,
+                ),
+                usedTranslation = false,
+                detectedLanguageCode = detectedLang,
+            )
+        }
+
+        val syntheticEvents = rawCues.mapIndexed { idx, cue ->
+            DialogueEvent(
+                id = "whisper_$idx",
+                startTimeMs = cue.startMs,
+                endTimeMs = cue.endMs,
+                sourceText = cue.sourceText,
+                translatedText = "",
+                speakerId = null,
+                speakerConfidence = 0.5f,
+                faceTrackId = null,
+                faceConfidence = 0f,
+                shotId = "shot_1",
+                needsTranslation = true,
+            )
+        }
+        val effectiveSrc = detectedLang.ifBlank { sourceLanguage }.ifBlank { "Auto-Detect" }
+        val trOutcome = executeDirectOpenAiResponsesTranslate(
+            apiKey = secretKey,
+            unfinished = syntheticEvents,
+            sourceLanguage = effectiveSrc,
+            targetLanguage = targetLanguage,
+            glossary = glossary,
+            priorContextLines = emptyList(),
+            capUsd = effectiveCap,
+            currentSpentUsd = updatedSpent,
+        )
+        return@withContext when (trOutcome) {
+            is OpenAiFallbackOutcome.Success -> {
+                val byId = trOutcome.lines.associateBy { it.id }
+                val merged = rawCues.mapIndexed { idx, cue ->
+                    val tr = byId["whisper_$idx"]
+                    if (tr != null && tr.naturalTranslation.isNotBlank()) {
+                        cue.copy(
+                            naturalTranslation = tr.naturalTranslation,
+                            literalTranslation = tr.literalTranslation,
+                            romanization = tr.romanization,
+                            culturalNote = tr.culturalNote,
+                            contextReason = tr.contextReason,
+                        )
+                    } else {
+                        cue
+                    }
+                }
+                OpenAiAudioTranscriptionOutcome.Success(
+                    cues = merged,
+                    model = "$directTranscriptionModel + ${trOutcome.model}",
+                    spend = trOutcome.spend.copy(requestCount = 2),
+                    usedTranslation = true,
+                    detectedLanguageCode = detectedLang,
+                )
+            }
+            else -> {
+                // Always return verified Whisper source captions even if translation budget/request fails
+                OpenAiAudioTranscriptionOutcome.Success(
+                    cues = rawCues,
+                    model = directTranscriptionModel,
+                    spend = OpenAiBackendSpendSnapshot(
+                        configured = true,
+                        model = directTranscriptionModel,
+                        capUsd = effectiveCap,
+                        spentUsd = updatedSpent,
+                        remainingUsd = (effectiveCap - updatedSpent).coerceAtLeast(0.0),
+                        requestCount = 1,
+                        capReached = updatedSpent >= effectiveCap - 1e-9,
+                        viaSecretsKey = true,
+                    ),
+                    usedTranslation = false,
+                    detectedLanguageCode = detectedLang,
+                )
+            }
+        }
     }
 
     private fun executeBackendTranslate(
@@ -456,10 +745,13 @@ class OpenAiFallbackBackendClient(
 
     companion object {
         const val OFFICIAL_OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
+        const val OFFICIAL_OPENAI_TRANSCRIPTIONS_URL = "https://api.openai.com/v1/audio/transcriptions"
         const val DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+        const val DEFAULT_OPENAI_TRANSCRIPTION_MODEL = "whisper-1"
 
         private const val GPT4O_MINI_INPUT_USD_PER_M = 0.15
         private const val GPT4O_MINI_OUTPUT_USD_PER_M = 0.60
+        private const val WHISPER_USD_PER_MINUTE = 0.006
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "10.0.2.2", "::1")
@@ -742,6 +1034,93 @@ class OpenAiFallbackBackendClient(
                         )
                     )
                 }
+            }
+        }
+
+        internal fun parseWhisperVerboseSegments(
+            root: JSONObject,
+            chunkStartMs: Long,
+            chunkDurationMs: Long,
+        ): List<AiTranscribedCue> {
+            val safeBaseMs = chunkStartMs.coerceAtLeast(0L)
+            val maxRelEndMs = (chunkDurationMs.coerceAtLeast(15_000L) + 1_500L)
+            val segments = root.optJSONArray("segments")
+            val parsed = buildList {
+                if (segments != null) {
+                    for (i in 0 until segments.length()) {
+                        val seg = segments.optJSONObject(i) ?: continue
+                        val text = seg.optString("text", "").trim()
+                        if (text.isBlank()) continue
+                        val noSpeechProb = seg.optDouble("no_speech_prob", 0.0)
+                        if (noSpeechProb.isFinite() && noSpeechProb > 0.88 && text.length < 16) continue
+                        val relStartMs = (seg.optDouble("start", 0.0) * 1000.0)
+                            .let { if (it.isFinite()) it.roundToLong() else 0L }
+                            .coerceIn(0L, maxRelEndMs)
+                        val relEndMs = (seg.optDouble("end", (relStartMs / 1000.0) + 2.2) * 1000.0)
+                            .let { if (it.isFinite()) it.roundToLong() else relStartMs + 2_200L }
+                            .coerceIn(relStartMs + 600L, maxRelEndMs + 1_500L)
+                        add(
+                            AiTranscribedCue(
+                                startMs = safeBaseMs + relStartMs,
+                                endMs = safeBaseMs + relEndMs,
+                                sourceText = text,
+                                naturalTranslation = "",
+                                literalTranslation = "",
+                                romanization = "",
+                                dialogueType = DialogueType.SPOKEN,
+                                suggestedSpeakerSlot = "UNCERTAIN",
+                                contextReason = "OpenAI Whisper fallback transcription",
+                                culturalNote = "",
+                            )
+                        )
+                    }
+                }
+            }
+            if (parsed.isNotEmpty()) return parsed
+            val wholeText = root.optString("text", "").trim()
+            if (wholeText.isBlank()) return emptyList()
+            val spanMs = chunkDurationMs.coerceIn(2_000L, 25_000L)
+            return listOf(
+                AiTranscribedCue(
+                    startMs = safeBaseMs,
+                    endMs = safeBaseMs + spanMs,
+                    sourceText = wholeText,
+                    naturalTranslation = "",
+                    literalTranslation = "",
+                    romanization = "",
+                    dialogueType = DialogueType.SPOKEN,
+                    suggestedSpeakerSlot = "UNCERTAIN",
+                    contextReason = "OpenAI Whisper fallback transcription",
+                    culturalNote = "",
+                )
+            )
+        }
+
+        internal fun audioExtensionForMime(mimeType: String): String = when {
+            mimeType.contains("webm", ignoreCase = true) -> "webm"
+            mimeType.contains("mp4", ignoreCase = true) || mimeType.contains("m4a", ignoreCase = true) -> "m4a"
+            mimeType.contains("ogg", ignoreCase = true) -> "ogg"
+            mimeType.contains("mpeg", ignoreCase = true) || mimeType.contains("mp3", ignoreCase = true) -> "mp3"
+            else -> "wav"
+        }
+
+        internal fun mapLanguageToIso6391(language: String): String? {
+            val low = language.trim().lowercase()
+            return when {
+                low.isBlank() || low.startsWith("auto") -> null
+                low == "ja" || low.startsWith("japanese") -> "ja"
+                low == "en" || low.startsWith("english") -> "en"
+                low == "es" || low.startsWith("spanish") -> "es"
+                low == "ko" || low.startsWith("korean") -> "ko"
+                low == "zh" || low.startsWith("chinese") || low.startsWith("mandarin") -> "zh"
+                low == "fr" || low.startsWith("french") -> "fr"
+                low == "de" || low.startsWith("german") -> "de"
+                low == "pt" || low.startsWith("portuguese") -> "pt"
+                low == "it" || low.startsWith("italian") -> "it"
+                low == "ru" || low.startsWith("russian") -> "ru"
+                low == "ar" || low.startsWith("arabic") -> "ar"
+                low.length == 2 -> low
+                else -> null
             }
         }
     }

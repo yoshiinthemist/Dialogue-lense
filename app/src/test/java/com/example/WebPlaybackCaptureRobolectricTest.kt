@@ -142,4 +142,26 @@ class WebPlaybackCaptureRobolectricTest {
         vm.openAudioCaptureConsentSheet()
         assertFalse(vm.uiState.value.showAudioCaptureConsentSheet)
     }
+
+    @Test
+    fun webViewerObservedInPagePlayPromotesPlaybackWithoutForcingPause() = withViewModel { vm ->
+        // Initial Viewer idle state is paused; tapping the page's own Play button sends isPlaying=true.
+        vm.onWebStreamPlaybackState(4_000L, 120_000L, true)
+        assertTrue(vm.uiState.value.isPlaying)
+        assertTrue(vm.uiState.value.readinessSnapshot.isWatchNowBypassActive)
+        // Must NOT force-pause the in-page playback
+        assertFalse(vm.uiState.value.streamPlayRequest?.second == false)
+    }
+
+    @Test
+    fun explicitAppPauseStillBlocksTrailingInPagePlayCallback() = withViewModel { vm ->
+        vm.onWebStreamPlaybackState(4_000L, 120_000L, true)
+        assertTrue(vm.uiState.value.isPlaying)
+        vm.pausePlayback()
+        assertFalse(vm.uiState.value.isPlaying)
+        // A stale/trailing isPlaying=true callback arriving right after Pause must be paused, not promoted
+        vm.onWebStreamPlaybackState(4_100L, 120_000L, true)
+        assertFalse(vm.uiState.value.isPlaying)
+        assertEquals(false, vm.uiState.value.streamPlayRequest?.second)
+    }
 }

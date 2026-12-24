@@ -573,4 +573,88 @@ class OpenAiFallbackAndChunkSplittingTest {
         assertTrue(blockedOutcome is com.example.data.ai.OpenAiFallbackOutcome.SpendingCapReached)
         assertEquals(1, calls)
     }
+
+    @Test
+    fun openAiWhisperAudioFallbackTranscribesAndTranslatesWithSpendTracking() = runBlocking {
+        val urlsCalled = mutableListOf<String>()
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            urlsCalled += url
+            assertEquals("Bearer sk-audio-test", req.header("Authorization"))
+            val bodyJson = if (url.endsWith("/audio/transcriptions")) {
+                JSONObject()
+                    .put("language", "japanese")
+                    .put("duration", 12.0)
+                    .put(
+                        "segments",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("start", 0.5)
+                                .put("end", 2.8)
+                                .put("text", "気をつけて！")
+                                .put("no_speech_prob", 0.02)
+                        )
+                    )
+                    .toString()
+            } else {
+                JSONObject()
+                    .put("model", "gpt-4o-mini")
+                    .put(
+                        "output_text",
+                        JSONObject().put(
+                            "lines",
+                            JSONArray().put(
+                                JSONObject()
+                                    .put("id", "whisper_0")
+                                    .put("naturalTranslation", "Watch out!")
+                                    .put("literalTranslation", "Be careful!")
+                                    .put("romanization", "Ki o tsukete!")
+                                    .put("culturalNote", "")
+                            )
+                        ).toString()
+                    )
+                    .put("usage", JSONObject().put("input_tokens", 1_000).put("output_tokens", 500))
+                    .toString()
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(bodyJson.toResponseBody("application/json".toMediaType()))
+                .build()
+        }
+
+        val okHttp = OkHttpClient.Builder().addInterceptor(interceptor).build()
+        val client = OpenAiFallbackBackendClient(
+            httpClient = okHttp,
+            secretsApiKeyProvider = { "sk-audio-test" },
+        )
+
+        val dummyWav = ByteArray(1024) { 1 }
+        val outcome = client.transcribeAudioChunk(
+            audioBytes = dummyWav,
+            audioMimeType = "audio/wav",
+            chunkStartMs = 10_000L,
+            chunkDurationMs = 12_000L,
+            sourceLanguage = "Japanese",
+            targetLanguage = "English",
+            capUsd = 1.0,
+            currentSpentUsd = 0.0,
+        )
+
+        assertTrue(outcome is com.example.data.ai.OpenAiAudioTranscriptionOutcome.Success)
+        val ok = outcome as com.example.data.ai.OpenAiAudioTranscriptionOutcome.Success
+        assertEquals(listOf(
+            OpenAiFallbackBackendClient.OFFICIAL_OPENAI_TRANSCRIPTIONS_URL,
+            OpenAiFallbackBackendClient.OFFICIAL_OPENAI_RESPONSES_URL,
+        ), urlsCalled)
+        assertTrue(ok.usedTranslation)
+        assertEquals(1, ok.cues.size)
+        assertEquals(10_500L, ok.cues[0].startMs)
+        assertEquals("気をつけて！", ok.cues[0].sourceText)
+        assertEquals("Watch out!", ok.cues[0].naturalTranslation)
+        assertTrue(ok.spend.spentUsd > 0.0)
+    }
 }

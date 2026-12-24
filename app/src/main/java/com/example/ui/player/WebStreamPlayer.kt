@@ -845,7 +845,7 @@ private fun buildWebStreamHookScript(
     return """
 (function() {
   var isScout = ${if (isScoutInstance) "true" else "false"};
-  var documentGeneration = $documentGeneration;
+  window.__dlDocumentGeneration = $documentGeneration;
   var seedDomain = '$safeSeedDomain';
   window.__dlIsolateVideo = ${if (initialIsolate) "true" else "false"};
   window.__dlDesiredMuted = ${if (initialMuted || isScoutInstance) "true" else "false"};
@@ -1172,6 +1172,14 @@ private fun buildWebStreamHookScript(
     }
   }
 
+  function hasMediaSourceOrData(v) {
+    if (!v) return false;
+    var hasSource = !!(v.currentSrc || v.src || (v.querySelector && v.querySelector('source')));
+    var hasData = !v.paused || v.readyState >= 1 || (v.videoWidth > 0 && v.videoHeight > 0) ||
+      (isFinite(v.duration) && v.duration > 0);
+    return hasSource || hasData;
+  }
+
   function scoreVideoCandidate(v) {
     var r = v.getBoundingClientRect();
     var area = Math.max(0, r.width * r.height);
@@ -1181,7 +1189,8 @@ private fun buildWebStreamHookScript(
     if (v.videoWidth > 0 && v.videoHeight > 0) score += 45000;
     if (isFinite(v.duration) && v.duration > 20) score += 60000;
     if (v.loop && !v.controls && (!isFinite(v.duration) || v.duration <= 20)) score -= 90000;
-    if (v.currentSrc || v.src || v.querySelector('source')) score += 15000;
+    if (v.currentSrc || v.src || (v.querySelector && v.querySelector('source'))) score += 15000;
+    if (!hasMediaSourceOrData(v)) score -= 500000;
     return score;
   }
 
@@ -1203,6 +1212,9 @@ private fun buildWebStreamHookScript(
     });
     var top = vids[0];
     if (!top) return null;
+    if (!hasMediaSourceOrData(top) && findFallbackPlayerIframe()) {
+      return null;
+    }
     var r = top.getBoundingClientRect();
     var usable = (r.width >= 60 && r.height >= 40) || !top.paused || (isFinite(top.duration) && top.duration > 0);
     return usable ? top : null;
@@ -1215,11 +1227,15 @@ private fun buildWebStreamHookScript(
     for (var i = 0; i < frames.length; i++) {
       var f = frames[i];
       var src = (f.getAttribute('src') || '').toLowerCase();
-      if (!src || src.indexOf('stripchat') >= 0 || src.indexOf('chaturbate') >= 0 || src.indexOf('exosrv') >= 0) continue;
+      if (!src || src.indexOf('stripchat') >= 0 || src.indexOf('chaturbate') >= 0 || src.indexOf('exosrv') >= 0 ||
+          src.indexOf('doubleclick') >= 0 || src.indexOf('googlesyndication') >= 0 ||
+          src.indexOf('juicyads') >= 0 || src.indexOf('trafficjunky') >= 0) continue;
       var r = f.getBoundingClientRect();
       var area = r.width * r.height;
+      var allowAttr = (f.getAttribute('allow') || '').toLowerCase();
       var looksEmbed = src.indexOf('embed') >= 0 || src.indexOf('player') >= 0 || src.indexOf('video') >= 0 ||
-        f.hasAttribute('allowfullscreen');
+        src.indexOf('/e/') >= 0 || f.hasAttribute('allowfullscreen') ||
+        allowAttr.indexOf('fullscreen') >= 0 || allowAttr.indexOf('autoplay') >= 0;
       if (looksEmbed && r.width >= 200 && r.height >= 120 && area > bestArea) {
         bestArea = area;
         best = f;
@@ -1442,7 +1458,7 @@ private fun buildWebStreamHookScript(
     window.__dlPlaybackDiagnostic = code;
     try {
       if (window.DialogueLensWeb && window.DialogueLensWeb.onPlaybackDiagnostic) {
-        window.DialogueLensWeb.onPlaybackDiagnostic(code, documentGeneration);
+        window.DialogueLensWeb.onPlaybackDiagnostic(code, window.__dlDocumentGeneration || 0);
       }
     } catch (e) {}
   }
@@ -1540,7 +1556,7 @@ private fun buildWebStreamHookScript(
     // Intent and observed playback are separate: blocked Play, buffering, and missing video stop the clock.
     var playing = hasObservedPlayback(v);
     try {
-      window.DialogueLensWeb.onProgress(curMs, durMs, playing, documentGeneration);
+      window.DialogueLensWeb.onProgress(curMs, durMs, playing, window.__dlDocumentGeneration || 0);
     } catch (err) {}
     if (!v) return;
     neutralizeClickShields(v);

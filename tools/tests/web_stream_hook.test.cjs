@@ -716,3 +716,43 @@ test('23. A newer pending seek replaces an older request, and Pause preserves th
   assert.equal(video.playCalls, 0, 'app Pause cancels late autoplay but must allow a paused seek');
   assert.equal(env.progressCalls.at(-1).playing, false);
 });
+
+test('24. Re-injecting hook updates active documentGeneration without resetting retry deadline', () => {
+  const env = createDomEnv();
+  let now = 10000;
+  env.windowObj.Date = { now: () => now };
+  const video = new FakeElement('video', { paused: false });
+  env.body.appendChild(video);
+
+  runHook(env, { documentGeneration: 3, initialPlaying: true });
+  const deadline = env.windowObj.__dlPlayKickDeadline;
+  assert.equal(env.progressCalls.at(-1).documentGeneration, 3);
+
+  runHook(env, { documentGeneration: 4, initialPlaying: true });
+  assert.equal(env.windowObj.__dlPlayKickDeadline, deadline);
+  assert.equal(env.progressCalls.at(-1).documentGeneration, 4);
+});
+
+test('25. Empty unready <video> tag does not shadow a valid embed iframe', () => {
+  const env = createDomEnv();
+  const emptyDummyVideo = new FakeElement('video', {
+    paused: true,
+    src: '',
+    rect: { left: 0, top: 0, width: 640, height: 360 },
+  });
+  emptyDummyVideo.readyState = 0;
+  emptyDummyVideo.videoWidth = 0;
+  emptyDummyVideo.videoHeight = 0;
+  emptyDummyVideo.duration = NaN;
+  const embedFrame = new FakeElement('iframe', {
+    src: 'https://embed.example.net/e/abc123',
+    rect: { left: 0, top: 0, width: 640, height: 360 },
+  });
+  embedFrame.setAttribute('allowfullscreen', 'true');
+  env.body.appendChild(emptyDummyVideo);
+  env.body.appendChild(embedFrame);
+
+  runHook(env, { isScoutInstance: false, initialIsolate: true });
+  assert.equal(embedFrame.classList.contains('dl-isolated-stage'), true);
+  assert.equal(emptyDummyVideo.classList.contains('dl-isolated-stage'), false);
+});

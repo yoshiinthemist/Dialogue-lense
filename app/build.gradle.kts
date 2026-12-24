@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.dialoguelens.vkpzmx"
     minSdk = 24
     targetSdk = 36
-    versionCode = 49
-    versionName = "49.0"
+    versionCode = 51
+    versionName = "51.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
