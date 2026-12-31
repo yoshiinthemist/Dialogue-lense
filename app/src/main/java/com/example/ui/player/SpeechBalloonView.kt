@@ -393,6 +393,7 @@ fun SpeechBalloonView(
         null
     }
 
+    val hostView = androidx.compose.ui.platform.LocalView.current
     val latestActualCenterX by androidx.compose.runtime.rememberUpdatedState(actualCenterX)
     val latestActualCenterY by androidx.compose.runtime.rememberUpdatedState(actualCenterY)
     val latestContainerWidthPx by androidx.compose.runtime.rememberUpdatedState(containerWidthPx)
@@ -412,28 +413,43 @@ fun SpeechBalloonView(
         .onSizeChanged { measuredSize = it }
         .then(
             if (isEditMode) {
-                Modifier.pointerInput(event.id) {
-                    detectDragGestures(
-                        onDrag = { change, dragAmount ->
-                            change.consume()
-                            dragOffsetXPx += dragAmount.x
-                            dragOffsetYPx += dragAmount.y
-                        },
-                        onDragEnd = {
-                            val cw = latestContainerWidthPx.coerceAtLeast(1f)
-                            val ch = latestContainerHeightPx.coerceAtLeast(1f)
-                            val newCx = (latestActualCenterX / cw).coerceIn(0.10f, 0.90f)
-                            val newCy = (latestActualCenterY / ch).coerceIn(0.10f, 0.88f)
-                            dragOffsetXPx = 0f
-                            dragOffsetYPx = 0f
-                            latestOnDragCommit(NormalizedPoint(newCx, newCy))
-                        },
-                        onDragCancel = {
-                            dragOffsetXPx = 0f
-                            dragOffsetYPx = 0f
-                        },
-                    )
-                }
+                Modifier
+                    .pointerInput(event.id, hostView) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val eventPass = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                                val anyPressed = eventPass.changes.any { it.pressed }
+                                hostView.parent?.requestDisallowInterceptTouchEvent(anyPressed)
+                            }
+                        }
+                    }
+                    .pointerInput(event.id, hostView) {
+                        detectDragGestures(
+                            onDragStart = {
+                                hostView.parent?.requestDisallowInterceptTouchEvent(true)
+                            },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                dragOffsetXPx += dragAmount.x
+                                dragOffsetYPx += dragAmount.y
+                            },
+                            onDragEnd = {
+                                hostView.parent?.requestDisallowInterceptTouchEvent(false)
+                                val cw = latestContainerWidthPx.coerceAtLeast(1f)
+                                val ch = latestContainerHeightPx.coerceAtLeast(1f)
+                                val newCx = (latestActualCenterX / cw).coerceIn(0.10f, 0.90f)
+                                val newCy = (latestActualCenterY / ch).coerceIn(0.10f, 0.88f)
+                                dragOffsetXPx = 0f
+                                dragOffsetYPx = 0f
+                                latestOnDragCommit(NormalizedPoint(newCx, newCy))
+                            },
+                            onDragCancel = {
+                                hostView.parent?.requestDisallowInterceptTouchEvent(false)
+                                dragOffsetXPx = 0f
+                                dragOffsetYPx = 0f
+                            },
+                        )
+                    }
             } else {
                 Modifier
             }

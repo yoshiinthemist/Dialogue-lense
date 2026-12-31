@@ -80,6 +80,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -714,6 +716,30 @@ fun VideoPlayerStage(
                         )
                     }
                 }
+            }
+
+            // Touch-scroll lock shield in Edit Mode: prevents the underlying WebView or parent
+            // scroll containers from hijacking vertical/horizontal gestures while moving balloons.
+            if (isEditMode) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(hostView) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val pass = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                                    val anyPressed = pass.changes.any { it.pressed }
+                                    hostView.parent?.requestDisallowInterceptTouchEvent(anyPressed)
+                                }
+                            }
+                        }
+                        .pointerInput(Unit) {
+                            detectDragGestures { change, _ ->
+                                change.consume()
+                            }
+                        }
+                        .testTag("edit_mode_scroll_shield"),
+                )
             }
 
             // Top Cell Header Stamp & Edit Badge (shown only in Edit Mode so story playback stays pure)
