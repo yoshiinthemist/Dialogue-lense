@@ -170,6 +170,8 @@ fun StartLauncherScreen(
     embeddedInNavigation: Boolean = false,
     backgroundPrep: com.example.ui.state.BackgroundPrepState = com.example.ui.state.BackgroundPrepState(),
     onResumeBackgroundPrep: () -> Unit = {},
+    hasConfiguredAiKey: Boolean = false,
+    onOpenAiKeysSettings: () -> Unit = {},
 ) {
     var urlInput by remember { mutableStateOf("") }
     var autoStartPendingUrl by remember { mutableStateOf<String?>(null) }
@@ -385,30 +387,63 @@ fun StartLauncherScreen(
 
                 // Header
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Surface(
-                        color = LensSky.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(20.dp),
-                        border = BorderStroke(1.dp, LensSky.copy(alpha = 0.45f)),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        Surface(
+                            color = LensSky.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(20.dp),
+                            border = BorderStroke(1.dp, LensSky.copy(alpha = 0.45f)),
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.ChatBubble,
-                                contentDescription = null,
-                                tint = LensSky,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Text(
-                                text = "DIALOGUELENS",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.7.sp,
-                                ),
-                                color = LensSky,
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.ChatBubble,
+                                    contentDescription = null,
+                                    tint = LensSky,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = "DIALOGUELENS",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.7.sp,
+                                    ),
+                                    color = LensSky,
+                                )
+                            }
+                        }
+
+                        val keyAccent = if (hasConfiguredAiKey) LensMint else LensAmber
+                        Surface(
+                            color = keyAccent.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(20.dp),
+                            border = BorderStroke(1.dp, keyAccent.copy(alpha = 0.55f)),
+                            onClick = onOpenAiKeysSettings,
+                            modifier = Modifier.testTag("start_ai_keys_button"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.AutoAwesome,
+                                    contentDescription = "Configure AI API keys",
+                                    tint = keyAccent,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = if (hasConfiguredAiKey) "AI Ready" else "Add AI Key",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = keyAccent,
+                                )
+                            }
                         }
                     }
 

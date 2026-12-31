@@ -493,6 +493,75 @@ fun DialogueLensScreen(
         )
     }
 
+    if (showPrivacySheet) {
+        ProjectAndPrivacySheet(
+            currentProject = state.project,
+            savedProjects = state.savedProjects,
+            exportProgress = state.exportProgress,
+            openAiFallbackEnabled = state.openAiFallbackEnabled,
+            openAiBackendUrl = state.openAiBackendUrl,
+            openAiSpendingCapUsd = state.openAiSpendingCapUsd,
+            openAiSpentUsd = state.openAiSpentUsd,
+            openAiBackendConfigured = state.openAiBackendConfigured,
+            openAiCapReached = state.openAiCapReached,
+            openAiFallbackStatusMessage = state.openAiFallbackStatusMessage,
+            apiKeySnapshot = state.apiKeySnapshot,
+            geminiConnectionStatus = state.geminiConnectionStatus,
+            isTestingGeminiConnection = state.isTestingGeminiConnection,
+            onSaveGeminiApiKey = viewModel::saveGeminiApiKey,
+            onSaveOpenAiApiKey = viewModel::saveOpenAiApiKey,
+            onSelectPrimaryAiProvider = viewModel::setPrimaryAiProvider,
+            onTestGeminiConnection = viewModel::testGeminiConnection,
+            onUpdateOpenAiBackendUrl = viewModel::updateOpenAiBackendUrl,
+            onUpdateOpenAiSpendingCapUsd = viewModel::updateOpenAiSpendingCapUsd,
+            onRequestEnableOpenAiFallback = viewModel::requestEnableOpenAiFallback,
+            onDisableOpenAiFallback = viewModel::disableOpenAiFallback,
+            onRefreshOpenAiStatus = viewModel::refreshOpenAiBackendStatus,
+            onDismiss = { showPrivacySheet = false },
+            onExportProjectJson = {
+                val safeName = state.project.title.replace(Regex("[^A-Za-z0-9_-]"), "_").take(24)
+                exportJsonLauncher.launch("${safeName}.dlens.json")
+            },
+            onExportSrt = {
+                launchSafSubtitleExport(
+                    project = state.project,
+                    format = SubtitleParser.SubtitleExportFormat.SRT,
+                    includeSpeakerPrefixes = true,
+                    translationMode = state.project.translationMode,
+                )
+            },
+            onExportVtt = {
+                launchSafSubtitleExport(
+                    project = state.project,
+                    format = SubtitleParser.SubtitleExportFormat.VTT,
+                    includeSpeakerPrefixes = true,
+                    translationMode = state.project.translationMode,
+                )
+            },
+            onExportAss = {
+                launchSafSubtitleExport(
+                    project = state.project,
+                    format = SubtitleParser.SubtitleExportFormat.ASS,
+                    includeSpeakerPrefixes = true,
+                    translationMode = state.project.translationMode,
+                )
+            },
+            onOpenSubtitleExportOptions = {
+                subtitleExportProject = state.project
+            },
+            onExportBurnedMp4 = {
+                val safeName = state.project.title.replace(Regex("[^A-Za-z0-9_-]"), "_").take(24)
+                exportMp4Launcher.launch("${safeName}_dialoguelens.mp4")
+            },
+            onImportProjectJson = {
+                importJsonLauncher.launch(arrayOf("application/json", "*/*"))
+            },
+            onOpenSavedProject = viewModel::loadProject,
+            onDeleteCurrentProject = viewModel::deleteCurrentProject,
+            onWipeAllProjects = viewModel::wipeAllLocalProjects,
+        )
+    }
+
     if (state.showStartLauncher && state.activeDestination == AppDestination.LIBRARY) {
         Box(modifier = Modifier.fillMaxSize()) {
             StartLauncherScreen(
@@ -524,6 +593,8 @@ fun DialogueLensScreen(
                 onExportSavedProjectSubtitles = { proj -> subtitleExportProject = proj },
                 backgroundPrep = state.backgroundPrep,
                 onResumeBackgroundPrep = viewModel::resumeBackgroundPrepProject,
+                hasConfiguredAiKey = state.apiKeySnapshot.hasGeminiKey || state.apiKeySnapshot.hasOpenAiKey,
+                onOpenAiKeysSettings = { showPrivacySheet = true },
             )
             if (!state.hasCompletedOnboarding) {
                 FirstTimeOnboardingOverlay(
@@ -1023,6 +1094,8 @@ fun DialogueLensScreen(
                                 embeddedInNavigation = true,
                                 backgroundPrep = state.backgroundPrep,
                                 onResumeBackgroundPrep = viewModel::resumeBackgroundPrepProject,
+                                hasConfiguredAiKey = state.apiKeySnapshot.hasGeminiKey || state.apiKeySnapshot.hasOpenAiKey,
+                                onOpenAiKeysSettings = { showPrivacySheet = true },
                             )
                         }
 
@@ -1719,75 +1792,6 @@ fun DialogueLensScreen(
             onStartWebStreamProject = viewModel::createWebStreamProject,
             onAttachSubtitleOnly = viewModel::attachSubtitleFileToCurrentProject,
             onLoadDemoScenario = viewModel::loadDemoScenario,
-        )
-    }
-
-    if (showPrivacySheet) {
-        ProjectAndPrivacySheet(
-            currentProject = state.project,
-            savedProjects = state.savedProjects,
-            exportProgress = state.exportProgress,
-            openAiFallbackEnabled = state.openAiFallbackEnabled,
-            openAiBackendUrl = state.openAiBackendUrl,
-            openAiSpendingCapUsd = state.openAiSpendingCapUsd,
-            openAiSpentUsd = state.openAiSpentUsd,
-            openAiBackendConfigured = state.openAiBackendConfigured,
-            openAiCapReached = state.openAiCapReached,
-            openAiFallbackStatusMessage = state.openAiFallbackStatusMessage,
-            apiKeySnapshot = state.apiKeySnapshot,
-            geminiConnectionStatus = state.geminiConnectionStatus,
-            isTestingGeminiConnection = state.isTestingGeminiConnection,
-            onSaveGeminiApiKey = viewModel::saveGeminiApiKey,
-            onSaveOpenAiApiKey = viewModel::saveOpenAiApiKey,
-            onSelectPrimaryAiProvider = viewModel::setPrimaryAiProvider,
-            onTestGeminiConnection = viewModel::testGeminiConnection,
-            onUpdateOpenAiBackendUrl = viewModel::updateOpenAiBackendUrl,
-            onUpdateOpenAiSpendingCapUsd = viewModel::updateOpenAiSpendingCapUsd,
-            onRequestEnableOpenAiFallback = viewModel::requestEnableOpenAiFallback,
-            onDisableOpenAiFallback = viewModel::disableOpenAiFallback,
-            onRefreshOpenAiStatus = viewModel::refreshOpenAiBackendStatus,
-            onDismiss = { showPrivacySheet = false },
-            onExportProjectJson = {
-                val safeName = state.project.title.replace(Regex("[^A-Za-z0-9_-]"), "_").take(24)
-                exportJsonLauncher.launch("${safeName}.dlens.json")
-            },
-            onExportSrt = {
-                launchSafSubtitleExport(
-                    project = state.project,
-                    format = SubtitleParser.SubtitleExportFormat.SRT,
-                    includeSpeakerPrefixes = true,
-                    translationMode = state.project.translationMode,
-                )
-            },
-            onExportVtt = {
-                launchSafSubtitleExport(
-                    project = state.project,
-                    format = SubtitleParser.SubtitleExportFormat.VTT,
-                    includeSpeakerPrefixes = true,
-                    translationMode = state.project.translationMode,
-                )
-            },
-            onExportAss = {
-                launchSafSubtitleExport(
-                    project = state.project,
-                    format = SubtitleParser.SubtitleExportFormat.ASS,
-                    includeSpeakerPrefixes = true,
-                    translationMode = state.project.translationMode,
-                )
-            },
-            onOpenSubtitleExportOptions = {
-                subtitleExportProject = state.project
-            },
-            onExportBurnedMp4 = {
-                val safeName = state.project.title.replace(Regex("[^A-Za-z0-9_-]"), "_").take(24)
-                exportMp4Launcher.launch("${safeName}_dialoguelens.mp4")
-            },
-            onImportProjectJson = {
-                importJsonLauncher.launch(arrayOf("application/json", "*/*"))
-            },
-            onOpenSavedProject = viewModel::loadProject,
-            onDeleteCurrentProject = viewModel::deleteCurrentProject,
-            onWipeAllProjects = viewModel::wipeAllLocalProjects,
         )
     }
 
