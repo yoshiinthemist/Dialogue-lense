@@ -821,7 +821,7 @@ fun VideoPlayerStage(
                                     modifier = Modifier.size(12.dp),
                                 )
                                 Text(
-                                    text = "EDIT MODE · Tap face or drag balloon",
+                                    text = "MOVE MODE · Tap anywhere on video to place bubble",
                                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                     color = CinemaObsidian,
                                 )
