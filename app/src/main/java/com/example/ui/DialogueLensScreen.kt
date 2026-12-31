@@ -522,6 +522,8 @@ fun DialogueLensScreen(
                 },
                 onLaunchPreparedProject = viewModel::launchPreparedProject,
                 onExportSavedProjectSubtitles = { proj -> subtitleExportProject = proj },
+                backgroundPrep = state.backgroundPrep,
+                onResumeBackgroundPrep = viewModel::resumeBackgroundPrepProject,
             )
             if (!state.hasCompletedOnboarding) {
                 FirstTimeOnboardingOverlay(
@@ -694,6 +696,8 @@ fun DialogueLensScreen(
                 onViewportOrFontScaleChanged = viewModel::onViewportOrFontScaleChanged,
                 measurementEpoch = state.measurementEpoch,
                 readinessSnapshot = state.readinessSnapshot,
+                backgroundPrep = state.backgroundPrep,
+                onContinueInBackground = viewModel::moveCurrentPrepToBackground,
                 onRetryBuffering = viewModel::retryBufferingReadiness,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -1017,6 +1021,8 @@ fun DialogueLensScreen(
                                 onLaunchPreparedProject = viewModel::launchPreparedProject,
                                 onExportSavedProjectSubtitles = { proj -> subtitleExportProject = proj },
                                 embeddedInNavigation = true,
+                                backgroundPrep = state.backgroundPrep,
+                                onResumeBackgroundPrep = viewModel::resumeBackgroundPrepProject,
                             )
                         }
 
@@ -1229,6 +1235,8 @@ fun DialogueLensScreen(
                                             onViewportOrFontScaleChanged = viewModel::onViewportOrFontScaleChanged,
                                             measurementEpoch = state.measurementEpoch,
                                             readinessSnapshot = state.readinessSnapshot,
+                                            backgroundPrep = state.backgroundPrep,
+                                            onContinueInBackground = viewModel::moveCurrentPrepToBackground,
                                             onRetryBuffering = viewModel::retryBufferingReadiness,
                                             modifier = Modifier.weight(1f),
                                         )
@@ -1468,6 +1476,8 @@ fun DialogueLensScreen(
                                         onViewportOrFontScaleChanged = viewModel::onViewportOrFontScaleChanged,
                                         measurementEpoch = state.measurementEpoch,
                                         readinessSnapshot = state.readinessSnapshot,
+                                        backgroundPrep = state.backgroundPrep,
+                                        onContinueInBackground = viewModel::moveCurrentPrepToBackground,
                                         onRetryBuffering = viewModel::retryBufferingReadiness,
                                     )
 

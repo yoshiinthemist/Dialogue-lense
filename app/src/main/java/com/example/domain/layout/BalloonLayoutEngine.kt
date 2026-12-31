@@ -1449,9 +1449,23 @@ class BalloonLayoutEngine {
         penalty += dist * 3.6f
 
         // Subtle directional flow: in single shots reward facing direction;
-        // in 2-shots reward staying cleanly above the speaker's own horizontal column.
+        // in multi-speaker shots strongly enforce staying on the speaker's own side of the frame
+        // and never hovering directly over a different speaker's head column just to dodge minor background props.
         if (isMultiSpeakerShot) {
-            penalty += abs(rect.centerX - targetFace.centerX) * 2.2f
+            penalty += abs(rect.centerX - targetFace.centerX) * 14f
+            val crossedToWrongHalf = (targetFace.centerX > 0.54f && rect.centerX < 0.44f) ||
+                (targetFace.centerX < 0.46f && rect.centerX > 0.56f)
+            if (crossedToWrongHalf) {
+                penalty += 48f
+            }
+            for (otherFace in faceExclusions) {
+                if (otherFace == targetFace) continue
+                val overOtherHeadColumn = rect.centerX in (otherFace.left - 0.08f)..(otherFace.right + 0.08f) &&
+                    abs(otherFace.centerX - targetFace.centerX) > 0.16f
+                if (overOtherHeadColumn) {
+                    penalty += 56f
+                }
+            }
         } else {
             if (headYawDeg > 10f && rect.centerX > targetFace.centerX) penalty -= 0.45f
             if (headYawDeg < -10f && rect.centerX < targetFace.centerX) penalty -= 0.45f

@@ -403,7 +403,7 @@ data class HealBeacon(
 
 @JsonClass(generateAdapter = true)
 data class BalloonStyleSettings(
-    val visualStyle: BubbleVisualStyle = BubbleVisualStyle.CINEMA_SUBTLE,
+    val visualStyle: BubbleVisualStyle = BubbleVisualStyle.MANGA_INK,
     val fontScale: Float = 1.0f,
     val balloonOpacity: Float = 0.86f,
     val highContrastMode: Boolean = false,

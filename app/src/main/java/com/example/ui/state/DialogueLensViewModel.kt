@@ -205,6 +205,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     private var tickerJob: Job? = null
     private var analysisJob: Job? = null
     private var introJob: Job? = null
+    private var backgroundPrepTrackerJob: Job? = null
     private var lookaheadJob: Job? = null
     private var aiTranslationJob: Job? = null
     private var speakerAnalysisJob: Job? = null
@@ -3301,6 +3302,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 preferLiteModel = preferLiteModel,
                 chunkDurationMs = chunkDurationMs,
                 priorContextLines = priorContextLines,
+                knownSpeakers = project.speakers,
             )
             if (geminiRes.isSuccess) {
                 val detailed = geminiRes.getOrThrow()
@@ -6689,17 +6691,22 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 return@launch
             }
 
-            // Step 1: Check persistent line translation cache first ($0 cost)
+            // Step 1: Check persistent line translation cache and per-line already-English bypass ($0 cost)
             val cachedLineUpdates = mutableMapOf<String, Pair<String, String>>()
             val uncachedEvents = mutableListOf<DialogueEvent>()
             translatable.forEach { evt ->
-                val cacheKey = ProjectStore.buildLineTranslationCacheKey(evt.sourceText, current.sourceLanguage, targetLang)
-                val cachedText = inMemoryTranslationCache[cacheKey]
-                if (!cachedText.isNullOrBlank()) {
-                    cachedLineUpdates[evt.id] = evt.sourceText to cachedText
+                if (com.example.data.ai.LanguageDetectionHelper.shouldSkipTranslation(evt.sourceText, targetLang)) {
+                    cachedLineUpdates[evt.id] = evt.sourceText to evt.sourceText
                     autoAnalyzedEventIds.add(evt.id)
                 } else {
-                    uncachedEvents.add(evt)
+                    val cacheKey = ProjectStore.buildLineTranslationCacheKey(evt.sourceText, current.sourceLanguage, targetLang)
+                    val cachedText = inMemoryTranslationCache[cacheKey]
+                    if (!cachedText.isNullOrBlank()) {
+                        cachedLineUpdates[evt.id] = evt.sourceText to cachedText
+                        autoAnalyzedEventIds.add(evt.id)
+                    } else {
+                        uncachedEvents.add(evt)
+                    }
                 }
             }
             if (cachedLineUpdates.isNotEmpty()) {
@@ -9262,6 +9269,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 }
             } else if (restoredFromCache) {
                 if (!fullyCached) {
+                    startBackgroundPrepMonitor(ytProject.id, ytProject.title)
                     runYouTubeScoutTranscriptPipeline(
                         projectId = ytProject.id,
                         videoId = youtubeVideoId,
@@ -9270,6 +9278,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                     )
                 }
             } else {
+                startBackgroundPrepMonitor(ytProject.id, ytProject.title)
                 runYouTubeScoutTranscriptPipeline(
                     projectId = ytProject.id,
                     videoId = youtubeVideoId,
@@ -10956,6 +10965,9 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             projectStore.saveProject(webProject)
             refreshSavedProjects()
 
+            if (cues.isEmpty()) {
+                startBackgroundPrepMonitor(webProject.id, webProject.title)
+            }
             if (_uiState.value.dualInstanceEnabled) {
                 startWebScoutPlaybackFromStart(webProject.id)
             }
@@ -11865,9 +11877,155 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         return words.take(half).joinToString(" ") to words.drop(half).joinToString(" ")
     }
 
+    /**
+     * Tracks initial video preparation elapsed time. Once preparation exceeds 12 seconds,
+     * enables seamless background handoff (letting the user browse other things inside or outside
+     * the app while scouts keep gathering and translating dialogue) and posts a ready notification
+     * the moment speech bubbles are ready.
+     */
+    private fun startBackgroundPrepMonitor(projectId: String, title: String) {
+        backgroundPrepTrackerJob?.cancel()
+        val startedAt = System.currentTimeMillis()
+        _uiState.update {
+            it.copy(
+                backgroundPrep = BackgroundPrepState(
+                    isPreparing = true,
+                    isMinimizedToBackground = false,
+                    startedAtEpochMs = startedAt,
+                    elapsedMs = 0L,
+                    projectId = projectId,
+                    projectTitle = title,
+                    statusText = it.scoutStatusText.ifBlank { "Scouts gathering dialogue & speakers..." },
+                    readyLinesCount = it.project.dialogueEvents.size,
+                    isReadyToWatch = false,
+                )
+            )
+        }
+        backgroundPrepTrackerJob = viewModelScope.launch {
+            var serviceStarted = false
+            while (true) {
+                delay(1_000L)
+                val cur = _uiState.value
+                if (cur.project.id != projectId) {
+                    if (serviceStarted) com.example.domain.background.BackgroundPrepService.stop(appContext)
+                    _uiState.update { it.copy(backgroundPrep = BackgroundPrepState()) }
+                    return@launch
+                }
+                val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L)
+                val cueCount = cur.project.dialogueEvents.size
+                val isOpeningReady = cur.isOpeningSpeakersReady ||
+                    (cueCount > 0 && !cur.readinessSnapshot.isBufferingHoldActive && !cur.isCinemaIntroActive)
+                if (isOpeningReady) {
+                    val wasBackgrounded = cur.backgroundPrep.isMinimizedToBackground ||
+                        elapsed >= com.example.domain.background.BackgroundPrepService.BACKGROUND_HANDOFF_THRESHOLD_MS
+                    _uiState.update {
+                        it.copy(
+                            backgroundPrep = it.backgroundPrep.copy(
+                                isPreparing = false,
+                                elapsedMs = elapsed,
+                                readyLinesCount = cueCount,
+                                statusText = "Ready to watch!",
+                                isReadyToWatch = it.backgroundPrep.isMinimizedToBackground,
+                            )
+                        )
+                    }
+                    if (wasBackgrounded) {
+                        com.example.domain.background.BackgroundPrepService.notifyReadyAndStop(
+                            context = appContext,
+                            title = cur.project.title.ifBlank { title },
+                            readyLines = cueCount,
+                        )
+                    } else if (serviceStarted) {
+                        com.example.domain.background.BackgroundPrepService.stop(appContext)
+                    }
+                    return@launch
+                }
+
+                val liveStatus = cur.scoutStatusText.ifBlank { "Scouts gathering & translating dialogue..." }
+                val shouldRunService = cur.backgroundPrep.isMinimizedToBackground ||
+                    elapsed >= com.example.domain.background.BackgroundPrepService.BACKGROUND_HANDOFF_THRESHOLD_MS
+                if (shouldRunService) {
+                    serviceStarted = true
+                    com.example.domain.background.BackgroundPrepService.startOrUpdate(
+                        context = appContext,
+                        title = cur.project.title.ifBlank { title },
+                        statusText = liveStatus,
+                        readyLines = cueCount,
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        backgroundPrep = it.backgroundPrep.copy(
+                            isPreparing = true,
+                            elapsedMs = elapsed,
+                            projectTitle = cur.project.title.ifBlank { title },
+                            statusText = liveStatus,
+                            readyLinesCount = cueCount,
+                            isReadyToWatch = false,
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Moves active video preparation to the background so the user can freely browse the library
+     * or switch to other apps while scouts finish gathering opening speech bubbles.
+     */
+    fun moveCurrentPrepToBackground() {
+        val cur = _uiState.value
+        val title = cur.project.title.ifBlank { "Video" }
+        val status = cur.scoutStatusText.ifBlank { "Scouts gathering & translating dialogue..." }
+        com.example.domain.background.BackgroundPrepService.startOrUpdate(
+            context = appContext,
+            title = title,
+            statusText = status,
+            readyLines = cur.project.dialogueEvents.size,
+        )
+        _uiState.update {
+            it.copy(
+                activeDestination = AppDestination.LIBRARY,
+                showStartLauncher = true,
+                backgroundPrep = it.backgroundPrep.copy(
+                    isPreparing = !it.isOpeningSpeakersReady,
+                    isMinimizedToBackground = true,
+                    projectId = cur.project.id,
+                    projectTitle = title,
+                    statusText = status,
+                    readyLinesCount = cur.project.dialogueEvents.size,
+                    isReadyToWatch = it.isOpeningSpeakersReady,
+                ),
+                statusBanner = "Loading \"$title\" in background — we'll notify you when it's ready.",
+            )
+        }
+    }
+
+    /**
+     * Returns immediately to the video that was preparing in the background.
+     */
+    fun resumeBackgroundPrepProject() {
+        val cur = _uiState.value
+        if (!cur.backgroundPrep.isPreparing) {
+            com.example.domain.background.BackgroundPrepService.stop(appContext)
+        }
+        _uiState.update {
+            it.copy(
+                activeDestination = AppDestination.WATCH,
+                showStartLauncher = false,
+                backgroundPrep = it.backgroundPrep.copy(
+                    isMinimizedToBackground = false,
+                    isReadyToWatch = false,
+                ),
+            )
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
         scoutHeartbeatService.stopMonitoring()
+        backgroundPrepTrackerJob?.cancel()
+        com.example.domain.background.BackgroundPrepService.stop(appContext)
         audioBridgeTelemetryJob?.cancel()
         audioBridgeSliceJob?.cancel()
         if (PlaybackAudioCaptureCoordinator.state.value.isCaptureActive) {

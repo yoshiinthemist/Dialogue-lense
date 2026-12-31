@@ -218,6 +218,8 @@ fun VideoPlayerStage(
     onViewportOrFontScaleChanged: (widthPx: Int, heightPx: Int, fontScale: Float) -> Unit = { _, _, _ -> },
     measurementEpoch: Long = 0L,
     readinessSnapshot: PlaybackReadinessSnapshot? = null,
+    backgroundPrep: com.example.ui.state.BackgroundPrepState = com.example.ui.state.BackgroundPrepState(),
+    onContinueInBackground: () -> Unit = {},
     onRetryBuffering: () -> Unit = onRetryYouTubeAiTranscript,
     onDismissQuickPicker: () -> Unit = {},
     modifier: Modifier = Modifier,
@@ -1269,6 +1271,8 @@ fun VideoPlayerStage(
                 totalWindows = scoutTotalWindows,
                 requiredOpeningWindows = requiredOpeningWindows,
                 readinessSnapshot = readinessSnapshot,
+                backgroundPrep = backgroundPrep,
+                onContinueInBackground = onContinueInBackground,
                 onRetryBuffering = onRetryBuffering,
                 onOpenAttachCaptions = onOpenAttachCaptions,
                 onSkipIntro = {

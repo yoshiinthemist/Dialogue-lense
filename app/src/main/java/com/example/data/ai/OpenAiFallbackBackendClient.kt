@@ -413,7 +413,33 @@ class OpenAiFallbackBackendClient(
             )
         }
 
-        val syntheticEvents = rawCues.mapIndexed { idx, cue ->
+        val nonEnglishIndexed = rawCues.mapIndexedNotNull { idx, cue ->
+            if (LanguageDetectionHelper.shouldSkipTranslation(cue.sourceText, targetLanguage)) {
+                null
+            } else {
+                idx to cue
+            }
+        }
+        if (nonEnglishIndexed.isEmpty()) {
+            return@withContext OpenAiAudioTranscriptionOutcome.Success(
+                cues = rawCues.map { it.copy(naturalTranslation = it.sourceText) },
+                model = directTranscriptionModel,
+                spend = OpenAiBackendSpendSnapshot(
+                    configured = true,
+                    model = directTranscriptionModel,
+                    capUsd = effectiveCap,
+                    spentUsd = updatedSpent,
+                    remainingUsd = (effectiveCap - updatedSpent).coerceAtLeast(0.0),
+                    requestCount = 1,
+                    capReached = updatedSpent >= effectiveCap - 1e-9,
+                    viaSecretsKey = true,
+                ),
+                usedTranslation = false,
+                detectedLanguageCode = detectedLang.ifBlank { "en" },
+            )
+        }
+
+        val syntheticEvents = nonEnglishIndexed.map { (idx, cue) ->
             DialogueEvent(
                 id = "whisper_$idx",
                 startTimeMs = cue.startMs,
@@ -457,17 +483,21 @@ class OpenAiFallbackBackendClient(
             is OpenAiFallbackOutcome.Success -> {
                 val byId = trOutcome.lines.associateBy { it.id }
                 val merged = rawCues.mapIndexed { idx, cue ->
-                    val tr = byId["whisper_$idx"]
-                    if (tr != null && tr.naturalTranslation.isNotBlank()) {
-                        cue.copy(
-                            naturalTranslation = tr.naturalTranslation,
-                            literalTranslation = tr.literalTranslation,
-                            romanization = tr.romanization,
-                            culturalNote = tr.culturalNote,
-                            contextReason = tr.contextReason,
-                        )
+                    if (LanguageDetectionHelper.shouldSkipTranslation(cue.sourceText, targetLanguage)) {
+                        cue.copy(naturalTranslation = cue.sourceText)
                     } else {
-                        cue
+                        val tr = byId["whisper_$idx"]
+                        if (tr != null && tr.naturalTranslation.isNotBlank()) {
+                            cue.copy(
+                                naturalTranslation = tr.naturalTranslation,
+                                literalTranslation = tr.literalTranslation,
+                                romanization = tr.romanization,
+                                culturalNote = tr.culturalNote,
+                                contextReason = tr.contextReason,
+                            )
+                        } else {
+                            cue
+                        }
                     }
                 }
                 OpenAiAudioTranscriptionOutcome.Success(

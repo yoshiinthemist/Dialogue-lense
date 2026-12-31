@@ -514,6 +514,7 @@ class TranslationAiService(
                 appendLine("6. Mark non-speech sound/music cues (e.g. '[applause]', '[♪ tense synth]', '[SFX: THUD]') with dialogueType=SOUND_DESCRIPTION and speakerSlot=UNCERTAIN.")
                 appendLine("7. CUTAWAY & REACTION-SHOT CONTINUITY: Whenever the camera shows a listener while another voice speaks off-screen, split at the exact cut timestamp, keep the voice's speakerSlot, and tag as OFF_SCREEN_LEFT, OFF_SCREEN_RIGHT, or OFF_SCREEN_BEHIND.")
                 appendLine("8. ONLY if there is genuinely zero audible speech or meaningful sound anywhere in ${windowStartSec}s–${windowEndSec}s, return an empty cues array AND set noSpeechConfirmed=true. Otherwise set noSpeechConfirmed=false.")
+                appendLine("9. ALREADY-ENGLISH RULE: Whenever target output language is English and a spoken sentence is ALREADY in English (including English words inside a mixed-language video), preserve that English sentence verbatim in naturalTranslation instead of paraphrasing or altering it.")
             }
 
             val youtubeWatchUrl = "https://www.youtube.com/watch?v=$cleanId"
@@ -747,6 +748,7 @@ class TranslationAiService(
         preferLiteModel: Boolean = true,
         chunkDurationMs: Long = 0L,
         priorContextLines: List<String> = emptyList(),
+        knownSpeakers: List<Speaker> = emptyList(),
     ): Result<AiAudioTranscriptionResult> {
         if (wavBytes.isEmpty()) {
             return Result.success(
@@ -763,6 +765,8 @@ class TranslationAiService(
                     glossary.forEach { g -> appendLine("  - ${g.term} -> ${g.translation}") }
                 }
             } else ""
+
+            val speakerRosterBlock = LanguageDetectionHelper.buildVideoWideSpeakerRosterBlock(knownSpeakers)
 
             val continuityBlock = if (priorContextLines.isNotEmpty()) {
                 buildString {
@@ -782,15 +786,17 @@ class TranslationAiService(
                 $taskLine
                 Source language hint: $sourceLanguage
                 Target output language: $targetLanguage
+                $speakerRosterBlock
                 $glossaryBlock
                 $continuityBlock
                 Rules:
                 - Segment into crisp, punchy 1-2 line manga speech-balloon cues with accurate startOffsetSec and endOffsetSec relative to start of this audio chunk (0.0s).
-                - Keep naturalTranslation lively, idiomatic, and concise for comic/manga speech balloons—preserve casual vs. polite register, Japanese slang/colloquialisms, honorific nuance, and emotional cadence instead of stiff textbook phrasing.
+                - ALREADY-ENGLISH RULE: If target output language is English and a spoken sentence is ALREADY in English, copy it verbatim into naturalTranslation without rewording or paraphrasing it.
+                - Keep non-English naturalTranslation lively, idiomatic, and concise for comic/manga speech balloons—preserve casual vs. polite register, Japanese slang/colloquialisms, honorific nuance, and emotional cadence instead of stiff textbook phrasing.
                 - Never hallucinate unrelated words during music, laughter, or noisy pauses; transcribe only genuinely audible speech.
                 - Use SOUND_DESCRIPTION for impactful ambient SFX, music shifts, and non-speech vocal reactions (e.g. "[SFX: SLAM!]", "[laughs softly]", "[♪ tense strings]").
                 - Flag clear off-screen voices as OFF_SCREEN_BEHIND.
-                - Assign consistent speakerSlot (A-F) by vocal timbre & turn-taking. Preserve legitimate repeated phrases at distinct timestamps.
+                - VIDEO-WIDE SPEAKER CONSISTENCY: Assign consistent speakerSlot (A-L) by vocal timbre & turn-taking, reusing the exact slots from VIDEO-WIDE SPEAKER MEMORY whenever a returning speaker talks. Preserve legitimate repeated phrases at distinct timestamps.
                 - ONLY set noSpeechConfirmed=true if the entire audio clip genuinely contains zero audible speech or meaningful sound. Otherwise set noSpeechConfirmed=false.
                 - Include a brief culturalNote only if there is a Japanese idiom, honorific nuance, or slang worth explaining.
             """.trimIndent()
@@ -1520,12 +1526,16 @@ class TranslationAiService(
                     val typeName = obj.jsonString("dialogueType", "SPOKEN")
                     val dialogueType = DialogueType.entries.firstOrNull { it.name == typeName } ?: DialogueType.SPOKEN
                     val rawNatural = obj.jsonString("naturalTranslation", "").trim()
-                    val natural = sanitizeParsedTranslation(
-                        sourceText = src,
-                        rawNaturalTranslation = rawNatural,
-                        sourceLanguage = sourceLanguage,
-                        targetLanguage = targetLanguage,
-                    )
+                    val natural = if (LanguageDetectionHelper.shouldSkipTranslation(src, targetLanguage)) {
+                        src
+                    } else {
+                        sanitizeParsedTranslation(
+                            sourceText = src,
+                            rawNaturalTranslation = rawNatural,
+                            sourceLanguage = sourceLanguage,
+                            targetLanguage = targetLanguage,
+                        )
+                    }
                     add(
                         AiTranscribedCue(
                             startMs = sMs,

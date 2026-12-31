@@ -1,0 +1,40 @@
+name: Build Standalone Android APK
+
+on:
+  push:
+    branches: [main, standalone-android]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run WebView Stream Hook Tests
+        run: node tools/tests/web_stream_hook.test.cjs
+
+      - name: Run Android Unit & Robolectric Tests
+        run: ./gradlew testDebugUnitTest --no-daemon --console=plain
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon --console=plain
+
+      - name: Upload Downloadable APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DialogueLens-standalone-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30

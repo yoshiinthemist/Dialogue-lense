@@ -51,6 +51,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,7 +60,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import kotlinx.coroutines.delay
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -165,8 +168,11 @@ fun StartLauncherScreen(
     onLaunchPreparedProject: () -> Unit = {},
     onExportSavedProjectSubtitles: (DialogueLensProject) -> Unit = {},
     embeddedInNavigation: Boolean = false,
+    backgroundPrep: com.example.ui.state.BackgroundPrepState = com.example.ui.state.BackgroundPrepState(),
+    onResumeBackgroundPrep: () -> Unit = {},
 ) {
     var urlInput by remember { mutableStateOf("") }
+    var autoStartPendingUrl by remember { mutableStateOf<String?>(null) }
     var pastedTranscriptInput by remember { mutableStateOf("") }
     var selectedVideoUri by remember { mutableStateOf<Uri?>(null) }
     var selectedVideoName by remember { mutableStateOf("") }
@@ -177,6 +183,7 @@ fun StartLauncherScreen(
     var translationMode by remember { mutableStateOf(TranslationMode.NATURAL) }
     var libraryQuery by remember { mutableStateOf("") }
     var librarySort by remember { mutableStateOf(LibrarySortOrder.RECENT) }
+    val clipboardManager = LocalClipboardManager.current
 
     val videoPhotoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -229,6 +236,73 @@ fun StartLauncherScreen(
     val isDrmRestricted = resolvedMedia?.capabilities?.isDrmRestricted == true
     val isUrlReady = !isDrmRestricted && (resolvedMedia?.isSupported == true || extractedYoutubeId != null || normalizedWebUrl != null)
 
+    fun launchUrlNow(rawTarget: String = urlInput) {
+        val target = rawTarget.trim()
+        val resolved = MediaSourceAdapterRegistry.default.resolveInput(target)
+        val ytId = resolved?.youtubeVideoId?.takeIf { it.isNotBlank() } ?: extractYouTubeId(target)
+        val webUrl = resolved?.normalizedUri?.takeIf { resolved.isSupported } ?: normalizeWebStreamUrl(target)
+        if (resolved?.capabilities?.isDrmRestricted == true) return
+        autoStartPendingUrl = null
+        when (resolved?.providerKind) {
+            MediaProviderKind.YOUTUBE_EMBED -> {
+                onStartYouTubeProject(
+                    resolved.normalizedUri,
+                    resolved.youtubeVideoId,
+                    selectedSubtitleUri,
+                    selectedSubtitleName,
+                    sourceLanguage,
+                    targetLanguage,
+                    translationMode,
+                    pastedTranscriptInput,
+                )
+            }
+            MediaProviderKind.DIRECT_MEDIA_URL -> {
+                onStartDirectMediaUrl(
+                    resolved.normalizedUri,
+                    selectedSubtitleUri,
+                    selectedSubtitleName,
+                    sourceLanguage,
+                    targetLanguage,
+                    translationMode,
+                    pastedTranscriptInput,
+                )
+            }
+            else -> {
+                if (ytId != null) {
+                    onStartYouTubeProject(
+                        target,
+                        ytId,
+                        selectedSubtitleUri,
+                        selectedSubtitleName,
+                        sourceLanguage,
+                        targetLanguage,
+                        translationMode,
+                        pastedTranscriptInput,
+                    )
+                } else if (webUrl != null) {
+                    onStartWebStreamProject(
+                        webUrl,
+                        selectedSubtitleUri,
+                        selectedSubtitleName,
+                        sourceLanguage,
+                        targetLanguage,
+                        translationMode,
+                        pastedTranscriptInput,
+                    )
+                }
+            }
+        }
+    }
+
+    // Brainless paste-to-start: when a full http(s) link is pasted, begin automatically after a brief cancel window
+    LaunchedEffect(autoStartPendingUrl) {
+        val pending = autoStartPendingUrl ?: return@LaunchedEffect
+        delay(1_100L)
+        if (autoStartPendingUrl == pending && urlInput.trim() == pending && isUrlReady && pastedTranscriptInput.isBlank()) {
+            launchUrlNow(pending)
+        }
+    }
+
     val contentBlock: @Composable (Modifier) -> Unit = { containerModifier ->
         Box(
             modifier = containerModifier
@@ -252,6 +326,63 @@ fun StartLauncherScreen(
                     .padding(horizontal = 20.dp, vertical = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
+                // Background Prep Floating Status Card (when user browsed away during >12s load)
+                if (backgroundPrep.isPreparing || backgroundPrep.isReadyToWatch) {
+                    val isReady = backgroundPrep.isReadyToWatch
+                    val accent = if (isReady) LensMint else LensSky
+                    Surface(
+                        color = accent.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.2.dp, accent.copy(alpha = 0.55f)),
+                        onClick = onResumeBackgroundPrep,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("background_prep_resume_card"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isReady) Icons.Filled.CheckCircle else Icons.Filled.AutoAwesome,
+                                contentDescription = null,
+                                tint = accent,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = if (isReady) {
+                                        "Ready to watch · ${backgroundPrep.projectTitle.ifBlank { "Video" }}"
+                                    } else {
+                                        "Loading in background · ${backgroundPrep.projectTitle.ifBlank { "Video" }} (${(backgroundPrep.elapsedMs / 1000L)}s)"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = accent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = if (isReady) {
+                                        "Tap to open with manga speech bubbles (${backgroundPrep.readyLinesCount} lines ready)"
+                                    } else {
+                                        backgroundPrep.statusText.ifBlank { "Scouts gathering & translating dialogue..." }
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Text(
+                                text = if (isReady) "Open" else "View",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = accent,
+                            )
+                        }
+                    }
+                }
+
                 // Header
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Surface(
@@ -287,7 +418,7 @@ fun StartLauncherScreen(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
-                        text = "Paste a video link, open a local file, or try the interactive demo. Existing captions are used first; AI fills missing dialogue automatically.",
+                        text = "Paste any video or Japanese web stream link to begin automatically. Non-English speech becomes manga bubbles; English stays verbatim.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -323,21 +454,75 @@ fun StartLauncherScreen(
 
                         OutlinedTextField(
                             value = urlInput,
-                            onValueChange = { urlInput = it },
-                            label = { Text("YouTube or web stream URL (https://...)") },
+                            onValueChange = { incoming ->
+                                val prev = urlInput
+                                urlInput = incoming
+                                val trimmed = incoming.trim()
+                                val looksLikePaste = (incoming.length - prev.length) >= 12 &&
+                                    (trimmed.startsWith("https://", ignoreCase = true) ||
+                                        trimmed.startsWith("http://", ignoreCase = true))
+                                if (looksLikePaste) {
+                                    val probe = MediaSourceAdapterRegistry.default.resolveInput(trimmed)
+                                    val ok = probe?.capabilities?.isDrmRestricted != true &&
+                                        (probe?.isSupported == true || extractYouTubeId(trimmed) != null || normalizeWebStreamUrl(trimmed) != null)
+                                    autoStartPendingUrl = if (ok) trimmed else null
+                                } else {
+                                    autoStartPendingUrl = null
+                                }
+                            },
+                            label = { Text("Paste any video or web stream URL (auto-starts)") },
                             singleLine = true,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("start_url_input"),
                         )
 
+                        if (autoStartPendingUrl != null) {
+                            Surface(
+                                color = LensMint.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, LensMint.copy(alpha = 0.45f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "Link pasted · Starting automatically...",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = LensMint,
+                                    )
+                                    OutlinedButton(
+                                        onClick = { autoStartPendingUrl = null },
+                                    ) {
+                                        Text("Cancel", fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+
                         Row(
                             modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             FilterChip(
+                                selected = false,
+                                onClick = {
+                                    val clip = clipboardManager.getText()?.text?.trim().orEmpty()
+                                    if (clip.isNotBlank()) {
+                                        urlInput = clip
+                                        launchUrlNow(clip)
+                                    }
+                                },
+                                label = { Text("Paste & Watch", fontSize = 12.sp) },
+                                modifier = Modifier.testTag("start_paste_and_watch_chip"),
+                            )
+                            FilterChip(
                                 selected = extractedYoutubeId == "RzagPoxaolQ",
                                 onClick = {
+                                    autoStartPendingUrl = null
                                     urlInput = "https://youtu.be/RzagPoxaolQ"
                                 },
                                 label = { Text("Load Test Video", fontSize = 12.sp) },
@@ -410,57 +595,7 @@ fun StartLauncherScreen(
 
                         Button(
                             enabled = isUrlReady,
-                            onClick = {
-                                when (resolvedMedia?.providerKind) {
-                                    MediaProviderKind.YOUTUBE_EMBED -> {
-                                        onStartYouTubeProject(
-                                            resolvedMedia.normalizedUri,
-                                            resolvedMedia.youtubeVideoId,
-                                            selectedSubtitleUri,
-                                            selectedSubtitleName,
-                                            sourceLanguage,
-                                            targetLanguage,
-                                            translationMode,
-                                            pastedTranscriptInput,
-                                        )
-                                    }
-                                    MediaProviderKind.DIRECT_MEDIA_URL -> {
-                                        onStartDirectMediaUrl(
-                                            resolvedMedia.normalizedUri,
-                                            selectedSubtitleUri,
-                                            selectedSubtitleName,
-                                            sourceLanguage,
-                                            targetLanguage,
-                                            translationMode,
-                                            pastedTranscriptInput,
-                                        )
-                                    }
-                                    else -> {
-                                        if (extractedYoutubeId != null) {
-                                            onStartYouTubeProject(
-                                                urlInput,
-                                                extractedYoutubeId,
-                                                selectedSubtitleUri,
-                                                selectedSubtitleName,
-                                                sourceLanguage,
-                                                targetLanguage,
-                                                translationMode,
-                                                pastedTranscriptInput,
-                                            )
-                                        } else if (normalizedWebUrl != null) {
-                                            onStartWebStreamProject(
-                                                normalizedWebUrl,
-                                                selectedSubtitleUri,
-                                                selectedSubtitleName,
-                                                sourceLanguage,
-                                                targetLanguage,
-                                                translationMode,
-                                                pastedTranscriptInput,
-                                            )
-                                        }
-                                    }
-                                }
-                            },
+                            onClick = { launchUrlNow(urlInput) },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = LensSky,
                                 contentColor = CinemaObsidian,

@@ -78,6 +78,8 @@ fun CinemaIntroOverlay(
     totalWindows: Int = 0,
     requiredOpeningWindows: Int = 1,
     readinessSnapshot: PlaybackReadinessSnapshot? = null,
+    backgroundPrep: com.example.ui.state.BackgroundPrepState = com.example.ui.state.BackgroundPrepState(),
+    onContinueInBackground: () -> Unit = {},
     onRetryBuffering: () -> Unit = {},
     onOpenAttachCaptions: () -> Unit = {},
     onSkipIntro: () -> Unit,
@@ -140,10 +142,12 @@ fun CinemaIntroOverlay(
                         )
                     }
 
+                    val elapsedSec = (backgroundPrep.elapsedMs / 1000L).coerceAtLeast(0L)
                     Text(
                         text = when {
                             isErrorOrTimeout -> "Dialogue unavailable here"
                             isSeekBuffer -> "Preparing dialogue at ${SubtitleParser.formatCompactTime(targetMs)}"
+                            elapsedSec >= 3L -> "Preparing dialogue · ${elapsedSec}s"
                             else -> "Preparing dialogue"
                         },
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
@@ -156,6 +160,9 @@ fun CinemaIntroOverlay(
                             isErrorOrTimeout -> readinessSnapshot.failureReason.ifBlank {
                                 "This section could not be prepared in time."
                             }
+                            backgroundPrep.exceedsTwelveSeconds ->
+                                "Taking longer than 12s — browse other things while scouts finish in the background."
+                            scoutStatusText.isNotBlank() -> scoutStatusText
                             willAutoResume -> "Playback will resume automatically once dialogue is synced."
                             else -> "Syncing speakers and timing for this moment."
                         },
@@ -279,8 +286,25 @@ fun CinemaIntroOverlay(
                     } else {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
+                            if (backgroundPrep.exceedsTwelveSeconds) {
+                                Surface(
+                                    color = SoftJade,
+                                    shape = RoundedCornerShape(18.dp),
+                                    onClick = onContinueInBackground,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("continue_in_background_button"),
+                                ) {
+                                    Text(
+                                        text = "Keep Loading in Background",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = CinemaObsidian,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                                    )
+                                }
+                            }
                             Surface(
                                 color = CinemaObsidian.copy(alpha = 0.85f),
                                 shape = RoundedCornerShape(18.dp),
@@ -309,7 +333,11 @@ fun CinemaIntroOverlay(
                                 }
                             }
                             Text(
-                                text = "Some bubbles may appear after dialogue catches up.",
+                                text = if (backgroundPrep.exceedsTwelveSeconds) {
+                                    "We'll notify you the second speech bubbles are ready."
+                                } else {
+                                    "Some bubbles may appear after dialogue catches up."
+                                },
                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                 color = InkSecondary.copy(alpha = 0.82f),
                                 textAlign = TextAlign.Center,

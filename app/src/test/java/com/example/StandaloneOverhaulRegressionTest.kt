@@ -348,4 +348,56 @@ class StandaloneOverhaulRegressionTest {
         assertTrue(outcome is SubtitleBatchExecutionOutcome.FailedOrCancelled)
         assertEquals(0, outcome.translatedCount)
     }
+
+    @Test
+    fun languageDetectionPreservesAlreadyEnglishAndBuildsVideoWideRoster() {
+        assertTrue(com.example.data.ai.LanguageDetectionHelper.shouldSkipTranslation("Wait—are you serious right now?", "English"))
+        assertTrue(com.example.data.ai.LanguageDetectionHelper.shouldSkipTranslation("I don't think that's going to work.", "en"))
+        assertFalse(com.example.data.ai.LanguageDetectionHelper.shouldSkipTranslation("雨が強くなってきたね。", "English"))
+        assertFalse(com.example.data.ai.LanguageDetectionHelper.shouldSkipTranslation("Arigatou gozaimasu, sensei!", "English"))
+        assertFalse(com.example.data.ai.LanguageDetectionHelper.shouldSkipTranslation("Wait—are you serious right now?", "Japanese"))
+
+        val roster = com.example.data.ai.LanguageDetectionHelper.buildVideoWideSpeakerRosterBlock(
+            listOf(
+                Speaker(id = "spk_a", defaultLabel = "Speaker A", customName = "Kenji", voicePitchHz = 124f, preferredScreenSideX = 0.25f),
+                Speaker(id = "spk_b", defaultLabel = "Speaker B", customName = "Sora", voicePitchHz = 218f, preferredScreenSideX = 0.74f, visualVoiceNotes = "trench coat, bright voice"),
+            )
+        )
+        assertTrue(roster.contains("Slot A (Kenji)"))
+        assertTrue(roster.contains("low/deep voice"))
+        assertTrue(roster.contains("Slot B (Sora)"))
+        assertTrue(roster.contains("trench coat"))
+        assertTrue(roster.contains("next unused slot (C)"))
+    }
+
+    @Test
+    fun balloonLayoutEngineKeepsSoraBalloonOnRightSideOfTwoShot() {
+        val demo = com.example.data.project.DemoScenarioFactory.createDemoProject()
+        assertEquals(com.example.data.model.BubbleVisualStyle.MANGA_INK, com.example.data.model.BalloonStyleSettings().visualStyle)
+
+        val engine = com.example.domain.layout.BalloonLayoutEngine()
+        val soraPlaced = engine.computeLayout(
+            project = demo,
+            currentMs = 5_000L,
+            styleSettings = demo.styleSettings.copy(visualStyle = com.example.data.model.BubbleVisualStyle.MANGA_INK),
+        )
+        assertEquals(1, soraPlaced.size)
+        val rect = soraPlaced.first().rect
+        assertTrue(
+            "Sora's balloon (right speaker x=0.74) must stay on the right side instead of jumping over Kenji, got centerX=${rect.centerX}",
+            rect.centerX > 0.50f,
+        )
+    }
+
+    @Test
+    fun backgroundPrepStateTriggersHandoffAtTwelveSeconds() {
+        val under = com.example.ui.state.BackgroundPrepState(isPreparing = true, elapsedMs = 11_999L)
+        val atThreshold = com.example.ui.state.BackgroundPrepState(isPreparing = true, elapsedMs = 12_000L)
+        val finished = com.example.ui.state.BackgroundPrepState(isPreparing = false, elapsedMs = 15_000L, isReadyToWatch = true)
+
+        assertFalse(under.exceedsTwelveSeconds)
+        assertTrue(atThreshold.exceedsTwelveSeconds)
+        assertFalse(finished.exceedsTwelveSeconds)
+    }
 }
+
