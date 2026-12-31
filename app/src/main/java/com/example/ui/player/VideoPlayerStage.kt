@@ -81,6 +81,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
@@ -730,6 +731,17 @@ fun VideoPlayerStage(
                                     val pass = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
                                     val anyPressed = pass.changes.any { it.pressed }
                                     hostView.parent?.requestDisallowInterceptTouchEvent(anyPressed)
+                                }
+                            }
+                        }
+                        .pointerInput(placedBalloons, selectedEventId, widthPx, heightPx) {
+                            detectTapGestures { offset ->
+                                val target = placedBalloons.firstOrNull { it.event.id == selectedEventId }
+                                    ?: placedBalloons.firstOrNull { it.event.dialogueType != DialogueType.SOUND_DESCRIPTION }
+                                if (target != null && widthPx > 1f && heightPx > 1f) {
+                                    val nx = (offset.x / widthPx).coerceIn(0.10f, 0.90f)
+                                    val ny = (offset.y / heightPx).coerceIn(0.10f, 0.88f)
+                                    onDragBalloonAnchor(target.event.id, NormalizedPoint(nx, ny))
                                 }
                             }
                         }
