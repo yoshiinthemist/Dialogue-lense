@@ -41,6 +41,7 @@ object PlaybackAudioCaptureCoordinator {
     private const val SUSTAINED_SILENCE_WARNING_MS = 2_500L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val assemblerLock = Any()
     private val assembler = CaptureSliceAssembler()
 
     private val _state = MutableStateFlow(PlaybackCaptureState())
@@ -78,24 +79,25 @@ object PlaybackAudioCaptureCoordinator {
             currentStatus == PlaybackCaptureStatus.PAUSED_OR_AD ||
             currentStatus == PlaybackCaptureStatus.SILENT_WARNING
         ) {
+            val bufferedMs = synchronized(assemblerLock) { assembler.bufferedDurationMs }
             val nextStatus = when {
                 observation.isAdPlaying || !observation.isPlaying -> PlaybackCaptureStatus.PAUSED_OR_AD
                 observation.isMuted -> PlaybackCaptureStatus.SILENT_WARNING
-                else -> currentStatus
+                else -> PlaybackCaptureStatus.LISTENING
             }
             val nextMessage = when {
-                observation.isAdPlaying -> "Paused capture during YouTube ad break"
+                observation.isAdPlaying -> "Paused capture during ad break"
                 observation.isMuted -> "Player is muted — unmute video to capture dialogue"
                 !observation.isPlaying -> "Playback paused — waiting for active playback"
                 nextStatus == PlaybackCaptureStatus.LISTENING ->
-                    "Listening (${assembler.bufferedDurationMs / 1000}s / ${_state.value.sliceDurationSec}s)"
+                    "Listening (${bufferedMs / 1000}s / ${_state.value.sliceDurationSec}s)"
                 else -> _state.value.statusMessage
             }
             _state.update {
                 it.copy(
                     status = nextStatus,
                     activeVideoId = observation.videoId,
-                    currentBufferFillMs = assembler.bufferedDurationMs,
+                    currentBufferFillMs = bufferedMs,
                     statusMessage = nextMessage,
                 )
             }
@@ -106,13 +108,13 @@ object PlaybackAudioCaptureCoordinator {
 
     fun setUidFilterMode(mode: CaptureUidFilterMode) {
         if (_state.value.isCaptureActive) return
-        assembler.uidFilterMode = mode
+        synchronized(assemblerLock) { assembler.uidFilterMode = mode }
         _state.update { it.copy(uidFilterMode = mode) }
     }
 
     fun setSliceDurationSec(seconds: Int) {
         val clamped = seconds.coerceIn(8, 35)
-        assembler.updateSliceDurationSec(clamped)
+        synchronized(assemblerLock) { assembler.updateSliceDurationSec(clamped) }
         _state.update { it.copy(sliceDurationSec = clamped) }
     }
 
@@ -157,15 +159,18 @@ object PlaybackAudioCaptureCoordinator {
     }
 
     fun requestStop(context: Context) {
+        val hadActiveCallback = activeStopServiceCallback != null
         stopCaptureInternal(
             targetStatus = PlaybackCaptureStatus.IDLE,
             reason = "Audio capture stopped",
         )
-        runCatching {
-            val stopIntent = Intent(context, MediaProjectionCaptureService::class.java).apply {
-                action = MediaProjectionCaptureService.ACTION_STOP_CAPTURE
+        if (!hadActiveCallback) {
+            runCatching {
+                val stopIntent = Intent(context, MediaProjectionCaptureService::class.java).apply {
+                    action = MediaProjectionCaptureService.ACTION_STOP_CAPTURE
+                }
+                context.stopService(stopIntent)
             }
-            context.startService(stopIntent)
         }
     }
 
@@ -418,12 +423,14 @@ object PlaybackAudioCaptureCoordinator {
                     lowSignalStartWallMs = null
                 }
 
-                val event = assembler.ingestPcmFrame(
-                    pcmBytes = readChunk,
-                    byteCount = readBytes,
-                    clock = clock,
-                    nowWallMs = nowWallMs,
-                )
+                val event = synchronized(assemblerLock) {
+                    assembler.ingestPcmFrame(
+                        pcmBytes = readChunk,
+                        byteCount = readBytes,
+                        clock = clock,
+                        nowWallMs = nowWallMs,
+                    )
+                }
                 handleSliceEvent(event)
 
                 val sustainedSilence = lowSignalStartWallMs != null &&
@@ -435,7 +442,8 @@ object PlaybackAudioCaptureCoordinator {
                         clock.isMuted || sustainedSilence -> PlaybackCaptureStatus.SILENT_WARNING
                         else -> PlaybackCaptureStatus.LISTENING
                     }
-                    val fillSec = (assembler.bufferedDurationMs / 1000L).toInt()
+                    val bufferedMs = synchronized(assemblerLock) { assembler.bufferedDurationMs }
+                    val fillSec = (bufferedMs / 1000L).toInt()
                     val targetSec = _state.value.sliceDurationSec
                     val statusMsg = when {
                         !hasCurrentClock -> "Waiting for a current video playback clock"
@@ -451,7 +459,7 @@ object PlaybackAudioCaptureCoordinator {
                         it.copy(
                             status = nextStatus,
                             activeVideoId = clock.videoId,
-                            currentBufferFillMs = assembler.bufferedDurationMs,
+                            currentBufferFillMs = bufferedMs,
                             liveRmsLevel = rms,
                             livePeakLevel = peak,
                             statusMessage = statusMsg,
@@ -461,11 +469,8 @@ object PlaybackAudioCaptureCoordinator {
             }
 
             // Flush any valid buffered tail >= 4s when stopping cleanly
-            if (!stopRequested.get()) {
-                handleSliceEvent(assembler.flushTailIfReady())
-            } else {
-                handleSliceEvent(assembler.flushTailIfReady())
-            }
+            val tailEvent = synchronized(assemblerLock) { assembler.flushTailIfReady() }
+            handleSliceEvent(tailEvent)
         } catch (_: CancellationException) {
             // Normal cancellation during stop
         } catch (t: Throwable) {
@@ -482,10 +487,12 @@ object PlaybackAudioCaptureCoordinator {
                 }
             }
             runCatching { audioRecord.release() }
+            synchronized(assemblerLock) { assembler.reset() }
         }
     }
 
     private fun handleSliceEvent(event: SliceAssemblyEvent?) {
+        val bufferedMs = synchronized(assemblerLock) { assembler.bufferedDurationMs }
         when (event) {
             is SliceAssemblyEvent.Emitted -> {
                 cacheWavSlice(event.slice)
@@ -496,7 +503,7 @@ object PlaybackAudioCaptureCoordinator {
                         verifiedSliceCount = current.verifiedSliceCount + 1,
                         latestArtifact = event.slice.artifact,
                         recentArtifacts = nextHistory,
-                        currentBufferFillMs = assembler.bufferedDurationMs,
+                        currentBufferFillMs = bufferedMs,
                     )
                 }
                 _emittedSlices.tryEmit(event.slice)
@@ -508,7 +515,7 @@ object PlaybackAudioCaptureCoordinator {
                     current.copy(
                         discardedSilentCount = current.discardedSilentCount + 1,
                         recentArtifacts = nextHistory,
-                        currentBufferFillMs = assembler.bufferedDurationMs,
+                        currentBufferFillMs = bufferedMs,
                         status = PlaybackCaptureStatus.SILENT_WARNING,
                         statusMessage = "Silent slice discarded (${event.artifact.durationMs / 1000}s); unmute or check UID filter",
                     )
@@ -518,7 +525,7 @@ object PlaybackAudioCaptureCoordinator {
                 _state.update { current ->
                     current.copy(
                         discardedDiscontinuityCount = current.discardedDiscontinuityCount + 1,
-                        currentBufferFillMs = assembler.bufferedDurationMs,
+                        currentBufferFillMs = bufferedMs,
                     )
                 }
             }
@@ -563,7 +570,7 @@ object PlaybackAudioCaptureCoordinator {
         activeStopServiceCallback = null
         endService?.invoke()
 
-        assembler.reset()
+        synchronized(assemblerLock) { assembler.reset() }
         _state.update {
             it.copy(
                 status = targetStatus,

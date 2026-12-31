@@ -154,6 +154,7 @@ class PlaybackReadinessController(
     private var requiresCoverageGate: Boolean = true
     private var baseRequiresCoverageGate: Boolean = true
     private var liveCaptureModeActive: Boolean = false
+    private var seekRequestedAtEpochMs: Long = 0L
 
     fun resetForMedia(
         initialPositionMs: Long,
@@ -173,6 +174,7 @@ class PlaybackReadinessController(
         val safeGen = initialSeekGeneration.coerceAtLeast(0L)
         this.seekGeneration = safeGen
         this.acknowledgedSeekGeneration = safeGen
+        this.seekRequestedAtEpochMs = 0L
         this.bufferingEpisodeId = 0L
         this.bufferingStartedAtEpochMs = 0L
         this.lastBufferingDurationMs = 0L
@@ -183,7 +185,7 @@ class PlaybackReadinessController(
         this.lastContiguousLeadMs = 0L
         this.lastVerifiedLeadMs = 0L
         this.measuredLatencyEmaMs = 0L
-        this.state = if (requiresCoverageGate) {
+        this.state = if (this.requiresCoverageGate) {
             PlaybackReadinessState.LOADING_MEDIA
         } else {
             PlaybackReadinessState.READY_PAUSED
@@ -203,7 +205,7 @@ class PlaybackReadinessController(
     fun setLiveCaptureMode(active: Boolean): PlaybackReadinessSnapshot {
         liveCaptureModeActive = active
         requiresCoverageGate = baseRequiresCoverageGate && !liveCaptureModeActive
-        if (active && isBufferingState(state)) {
+        if (active && (isBufferingState(state) || state == PlaybackReadinessState.LOADING_MEDIA)) {
             waitTimedOut = false
             failureReason = ""
             pendingAutoResume = null
@@ -304,6 +306,7 @@ class PlaybackReadinessController(
             requestedTargetMs.coerceAtLeast(0L)
         }
         seekGeneration++
+        seekRequestedAtEpochMs = nowEpochMs
         currentPositionMs = clamped
         targetPositionMs = clamped
         pendingAutoResume = null
@@ -334,7 +337,8 @@ class PlaybackReadinessController(
 
     /**
      * Acknowledges that the underlying media player has actually landed near [reportedPositionMs]
-     * for the active seek generation. Rejects stale pre-seek ticks until acknowledgment occurs.
+     * for the active seek generation. Rejects stale pre-seek ticks until acknowledgment occurs,
+     * with a bounded timeout so long-GOP keyframe snaps >1.8s away never freeze playback forever.
      */
     fun onPlayerPositionSample(
         reportedPositionMs: Long,
@@ -345,9 +349,15 @@ class PlaybackReadinessController(
         val safePos = reportedPositionMs.coerceAtLeast(0L)
         val isSeekPendingAck = seekGeneration > acknowledgedSeekGeneration
         if (isSeekPendingAck) {
-            if (abs(safePos - targetPositionMs) <= SEEK_ACK_TOLERANCE_MS) {
+            val seekWaitElapsed = if (seekRequestedAtEpochMs > 0L) (nowEpochMs - seekRequestedAtEpochMs) else 0L
+            val closeEnough = abs(safePos - targetPositionMs) <= SEEK_ACK_TOLERANCE_MS
+            val timedOutKeyFrameSnap = seekWaitElapsed >= 3_000L && playerIsPlaying
+            if (closeEnough || timedOutKeyFrameSnap) {
                 acknowledgedSeekGeneration = seekGeneration
                 currentPositionMs = safePos
+                if (timedOutKeyFrameSnap) {
+                    targetPositionMs = safePos
+                }
             } else {
                 // Ignore stale pre-seek position sample while player is still moving to targetPositionMs
                 return evaluateCoverage(ledger, nowEpochMs)

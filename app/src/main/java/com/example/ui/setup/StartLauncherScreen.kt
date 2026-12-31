@@ -187,10 +187,18 @@ fun StartLauncherScreen(
         }
     }
 
+    val context = androidx.compose.ui.platform.LocalContext.current
+
     val videoDocPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
             selectedVideoUri = uri
             selectedVideoName = uri.lastPathSegment?.substringAfterLast('/') ?: "Local MP4"
         }
@@ -200,6 +208,12 @@ fun StartLauncherScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
             selectedSubtitleUri = uri
             selectedSubtitleName = uri.lastPathSegment?.substringAfterLast('/') ?: "subtitles.srt"
         }
@@ -841,7 +855,7 @@ fun StartLauncherScreen(
                             val readinessText = when {
                                 attentionBeacons > 0 -> "$attentionBeacons beacon${if (attentionBeacons == 1) "" else "s"} to review"
                                 activeBeacons > 0 -> "Healing in progress"
-                                proj.dialogueEvents.isNotEmpty() -> "Ready offline"
+                                proj.dialogueEvents.isNotEmpty() -> if (proj.videoSource.kind == com.example.data.model.VideoSourceKind.LOCAL_MP4 || proj.videoSource.kind == com.example.data.model.VideoSourceKind.DEMO_SCENARIO) "Ready offline" else "Saved captions"
                                 else -> "Ready to prepare"
                             }
                             val readinessAccent = when {

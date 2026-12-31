@@ -171,4 +171,7 @@ data class DialogueLensUiState(
     val openAiCapReached: Boolean = false,
     val openAiFallbackStatusMessage: String = "",
     val showOpenAiFallbackConfirmDialog: Boolean = false,
+    val apiKeySnapshot: com.example.data.ai.ApiKeySnapshot = com.example.data.ai.ApiKeySnapshot(),
+    val geminiConnectionStatus: String = "",
+    val isTestingGeminiConnection: Boolean = false,
 )

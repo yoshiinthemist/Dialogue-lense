@@ -26,7 +26,7 @@ enum class ScoutHeartbeatStatus(val label: String) {
 
 data class ScoutHeartbeatSnapshot(
     val status: ScoutHeartbeatStatus = ScoutHeartbeatStatus.IDLE,
-    val modelName: String = "gemini-3.8-flash",
+    val modelName: String = AiModelConfig.GEMINI_PRIMARY_MODEL,
     val consecutiveFailures: Int = 0,
     val retryAttempt: Int = 0,
     val maxRetries: Int = 3,
@@ -40,7 +40,8 @@ data class ScoutHeartbeatSnapshot(
 ) {
     private fun shortModelLabel(): String = when {
         modelName.contains("lite", ignoreCase = true) -> "Flash-Lite"
-        modelName.contains("3.8", ignoreCase = true) -> "3.8 Flash"
+        modelName.contains("2.5", ignoreCase = true) -> "2.5 Flash"
+        modelName.contains("whisper", ignoreCase = true) || modelName.contains("gpt", ignoreCase = true) -> "OpenAI"
         else -> "AI Scout"
     }
 
@@ -69,8 +70,9 @@ class ScoutHeartbeatService(
     val snapshot: StateFlow<ScoutHeartbeatSnapshot> = _snapshot.asStateFlow()
 
     private var monitorJob: Job? = null
+    private val activeRetryCalls = java.util.concurrent.atomic.AtomicInteger(0)
 
-    fun resetForNewStream(modelName: String = "gemini-3.8-flash") {
+    fun resetForNewStream(modelName: String = AiModelConfig.GEMINI_PRIMARY_MODEL) {
         _snapshot.value = ScoutHeartbeatSnapshot(
             status = ScoutHeartbeatStatus.IDLE,
             modelName = modelName,
@@ -151,85 +153,94 @@ class ScoutHeartbeatService(
      * policy halt (`shouldContinue == false`), or coroutine cancellation.
      */
     suspend fun <T> executeWithBackoffRetry(
-        modelName: String = "gemini-3.5-flash-lite",
+        modelName: String = AiModelConfig.GEMINI_LITE_MODEL,
         maxRetries: Int = 3,
         onWarmToken: (suspend (attempt: Int) -> Unit)? = null,
         onRetryScheduled: (suspend (attempt: Int, maxRetries: Int, delayMs: Long, error: Throwable?) -> Unit)? = null,
         shouldContinue: (() -> Boolean)? = null,
         block: suspend () -> Result<T>,
     ): Result<T> {
-        var attempt = 0
-        var lastResult: Result<T>
-        while (true) {
-            if (shouldContinue?.invoke() == false) {
-                return Result.failure(ScoutExecutionGatedException("Halted by request policy before invocation"))
-            }
-            val startedMs = clockMs()
-            lastResult = try {
-                block()
-            } catch (e: TimeoutCancellationException) {
-                Result.failure(e)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Result.failure(e)
-            }
+        activeRetryCalls.incrementAndGet()
+        try {
+            var attempt = 0
+            var lastResult: Result<T>
+            while (true) {
+                if (shouldContinue?.invoke() == false) {
+                    return Result.failure(ScoutExecutionGatedException("Halted by request policy before invocation"))
+                }
+                val startedMs = clockMs()
+                lastResult = try {
+                    block()
+                } catch (e: TimeoutCancellationException) {
+                    Result.failure(e)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
 
-            if (lastResult.isSuccess) {
-                val elapsed = (clockMs() - startedMs).coerceAtLeast(1L)
-                recordSuccess(latencyMs = elapsed, modelName = modelName)
-                return lastResult
-            }
+                if (lastResult.isSuccess) {
+                    val elapsed = (clockMs() - startedMs).coerceAtLeast(1L)
+                    recordSuccess(latencyMs = elapsed, modelName = modelName)
+                    return lastResult
+                }
 
-            val err = lastResult.exceptionOrNull()
-            if (err is CancellationException && err !is TimeoutCancellationException) throw err
-            if (err is ScoutExecutionGatedException) return lastResult
-            if (TranslationAiService.isOutputLimitTruncatedError(err)) {
-                return lastResult
-            }
-            if (TranslationAiService.isQuotaOrCreditExhaustedError(err)) {
-                recordFailure(err, retryAttempt = attempt, maxRetries = maxRetries, nextDelayMs = 0L)
-                return lastResult
-            }
+                val err = lastResult.exceptionOrNull()
+                if (err is CancellationException && err !is TimeoutCancellationException) throw err
+                if (err is ScoutExecutionGatedException) return lastResult
+                if (TranslationAiService.isOutputLimitTruncatedError(err)) {
+                    return lastResult
+                }
+                if (TranslationAiService.isAuthOrKeyError(err)) {
+                    recordFailure(err, retryAttempt = attempt, maxRetries = maxRetries, nextDelayMs = 0L)
+                    return lastResult
+                }
+                if (TranslationAiService.isQuotaOrCreditExhaustedError(err)) {
+                    recordFailure(err, retryAttempt = attempt, maxRetries = maxRetries, nextDelayMs = 0L)
+                    return lastResult
+                }
 
-            if (shouldContinue?.invoke() == false) {
-                return Result.failure(ScoutExecutionGatedException("Halted by request policy before retry"))
-            }
+                if (shouldContinue?.invoke() == false) {
+                    return Result.failure(ScoutExecutionGatedException("Halted by request policy before retry"))
+                }
 
-            if (attempt >= maxRetries) {
-                recordFailure(err, retryAttempt = attempt, maxRetries = maxRetries, nextDelayMs = 0L)
-                return lastResult
-            }
+                if (attempt >= maxRetries) {
+                    recordFailure(err, retryAttempt = attempt, maxRetries = maxRetries, nextDelayMs = 0L)
+                    return lastResult
+                }
 
-            attempt++
-            val backoffMs = computeBackoffDelayMs(
-                attempt = attempt,
-                baseDelayMs = baseDelayMs,
-                maxDelayMs = maxDelayMs,
-                jitterMs = if (baseDelayMs >= 500L) Random.nextLong(0L, 260L) else 0L,
-            )
-            recordFailure(
-                error = err,
-                retryAttempt = attempt,
-                maxRetries = maxRetries,
-                nextDelayMs = backoffMs,
-            )
-            onRetryScheduled?.invoke(attempt, maxRetries, backoffMs, err)
-            sleepFn(backoffMs)
-            if (shouldContinue?.invoke() == false) {
-                return Result.failure(ScoutExecutionGatedException("Halted by request policy after backoff delay"))
-            }
+                attempt++
+                val backoffMs = computeBackoffDelayMs(
+                    attempt = attempt,
+                    baseDelayMs = baseDelayMs,
+                    maxDelayMs = maxDelayMs,
+                    jitterMs = if (baseDelayMs >= 500L) Random.nextLong(0L, 260L) else 0L,
+                )
+                recordFailure(
+                    error = err,
+                    retryAttempt = attempt,
+                    maxRetries = maxRetries,
+                    nextDelayMs = backoffMs,
+                )
+                onRetryScheduled?.invoke(attempt, maxRetries, backoffMs, err)
+                sleepFn(backoffMs)
+                if (shouldContinue?.invoke() == false) {
+                    return Result.failure(ScoutExecutionGatedException("Halted by request policy after backoff delay"))
+                }
 
-            if (TranslationAiService.isAppCheckTransientError(err)) {
-                onWarmToken?.invoke(attempt)
+                if (TranslationAiService.isAppCheckTransientError(err)) {
+                    onWarmToken?.invoke(attempt)
+                }
             }
+        } finally {
+            activeRetryCalls.decrementAndGet()
         }
     }
 
     /**
      * Watches active playback and automatically runs a lightweight Flash-Lite connectivity probe
      * with exponential backoff whenever the stream previously suffered a dropout/degradation.
-     * Consumes zero extra tokens when healthy or paused.
+     * Consumes zero extra tokens when healthy or paused, and skips probing while active retries run.
      */
     fun startPlaybackMonitor(
         scope: CoroutineScope,
@@ -241,7 +252,7 @@ class ScoutHeartbeatService(
             var monitorAttempt = 0
             while (isActive) {
                 sleepFn(5_000L)
-                if (!shouldMonitor()) {
+                if (!shouldMonitor() || activeRetryCalls.get() > 0) {
                     monitorAttempt = 0
                     continue
                 }
@@ -259,11 +270,16 @@ class ScoutHeartbeatService(
                     val probeRes = probe()
                     if (probeRes.isSuccess) {
                         monitorAttempt = 0
-                        recordSuccess(latencyMs = probeRes.getOrDefault(1L))
+                        recordSuccess(
+                            latencyMs = probeRes.getOrDefault(1L),
+                            modelName = AiModelConfig.GEMINI_LITE_MODEL,
+                        )
                         onConnectionRecovered()
                     } else {
                         val err = probeRes.exceptionOrNull()
-                        if (TranslationAiService.isQuotaOrCreditExhaustedError(err)) {
+                        if (TranslationAiService.isQuotaOrCreditExhaustedError(err) ||
+                            TranslationAiService.isAuthOrKeyError(err)
+                        ) {
                             recordFailure(err)
                         } else {
                             monitorAttempt = (monitorAttempt + 1).coerceAtMost(5)

@@ -173,7 +173,9 @@ import com.example.ui.theme.NonSpeakerBubbleWhite
 import com.example.ui.theme.SpeakerAccentPalette
 import com.example.ui.theme.UnknownSpeakerGray
 import com.example.ui.theme.WarmAmber
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private data class PendingSubtitleExport(
     val project: DialogueLensProject,
@@ -218,6 +220,20 @@ fun DialogueLensScreen(
             youtubeSessionHolder.dispose()
         }
     }
+
+    val viewerWebStreamSessionHolder = remember(
+        state.project.id,
+        state.project.videoSource.uriString,
+    ) {
+        com.example.ui.player.WebStreamSessionHolder()
+    }
+    DisposableEffect(viewerWebStreamSessionHolder) {
+        onDispose {
+            viewerWebStreamSessionHolder.dispose()
+        }
+    }
+
+    val ioExportScope = androidx.compose.runtime.rememberCoroutineScope()
 
     val exportJsonLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -379,9 +395,11 @@ fun DialogueLensScreen(
         if (uri != null) {
             val captured = viewModel.getLatestCapturedWavBytes()
             if (captured != null) {
-                runCatching {
-                    context.contentResolver.openOutputStream(uri)?.use { out ->
-                        out.write(captured.second)
+                ioExportScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(captured.second)
+                        }
                     }
                 }
             }
@@ -393,9 +411,11 @@ fun DialogueLensScreen(
     ) { uri ->
         if (uri != null) {
             val json = viewModel.buildAudioCaptureProofJson()
-            runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(json.toByteArray(Charsets.UTF_8))
+            ioExportScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                    }
                 }
             }
         }
@@ -637,6 +657,7 @@ fun DialogueLensScreen(
                 onScoutWebNavChanged = viewModel::onScoutWebNavChanged,
                 scoutSessionHolder = scoutSessionHolder,
                 youtubeSessionHolder = youtubeSessionHolder,
+                viewerWebStreamSessionHolder = viewerWebStreamSessionHolder,
                 showScoutBrowserModal = state.showScoutBrowserModal,
                 onScoutYouTubePlaybackState = viewModel::onScoutYouTubePlaybackState,
                 onScoutWebStreamPlaybackState = viewModel::onScoutWebStreamPlaybackState,
@@ -1173,6 +1194,7 @@ fun DialogueLensScreen(
                                             onScoutWebNavChanged = viewModel::onScoutWebNavChanged,
                                             scoutSessionHolder = scoutSessionHolder,
                                             youtubeSessionHolder = youtubeSessionHolder,
+                viewerWebStreamSessionHolder = viewerWebStreamSessionHolder,
                                             showScoutBrowserModal = state.showScoutBrowserModal,
                                             onScoutYouTubePlaybackState = viewModel::onScoutYouTubePlaybackState,
                                             onScoutWebStreamPlaybackState = viewModel::onScoutWebStreamPlaybackState,
@@ -1410,6 +1432,7 @@ fun DialogueLensScreen(
                                         onScoutWebNavChanged = viewModel::onScoutWebNavChanged,
                                         scoutSessionHolder = scoutSessionHolder,
                                         youtubeSessionHolder = youtubeSessionHolder,
+                viewerWebStreamSessionHolder = viewerWebStreamSessionHolder,
                                         showScoutBrowserModal = state.showScoutBrowserModal,
                                         onScoutYouTubePlaybackState = viewModel::onScoutYouTubePlaybackState,
                                         onScoutWebStreamPlaybackState = viewModel::onScoutWebStreamPlaybackState,
@@ -1701,6 +1724,13 @@ fun DialogueLensScreen(
             openAiBackendConfigured = state.openAiBackendConfigured,
             openAiCapReached = state.openAiCapReached,
             openAiFallbackStatusMessage = state.openAiFallbackStatusMessage,
+            apiKeySnapshot = state.apiKeySnapshot,
+            geminiConnectionStatus = state.geminiConnectionStatus,
+            isTestingGeminiConnection = state.isTestingGeminiConnection,
+            onSaveGeminiApiKey = viewModel::saveGeminiApiKey,
+            onSaveOpenAiApiKey = viewModel::saveOpenAiApiKey,
+            onSelectPrimaryAiProvider = viewModel::setPrimaryAiProvider,
+            onTestGeminiConnection = viewModel::testGeminiConnection,
             onUpdateOpenAiBackendUrl = viewModel::updateOpenAiBackendUrl,
             onUpdateOpenAiSpendingCapUsd = viewModel::updateOpenAiSpendingCapUsd,
             onRequestEnableOpenAiFallback = viewModel::requestEnableOpenAiFallback,

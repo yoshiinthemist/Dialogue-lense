@@ -1,5 +1,6 @@
 package com.example.domain.analysis
 
+import com.example.data.ai.AiModelConfig
 import com.example.data.model.DialogueEvent
 import com.example.data.model.DialogueLensProject
 import com.example.data.model.DialogueType
@@ -13,8 +14,8 @@ enum class ScoutExecutionTier(
     val displayLabel: String,
     val preferLite: Boolean,
 ) {
-    BEST_AI("gemini-3.8-flash", "Gemini 3.8 Flash", false),
-    LITE_AI("gemini-3.5-flash-lite", "Flash-Lite", true),
+    BEST_AI(AiModelConfig.GEMINI_PRIMARY_MODEL, AiModelConfig.GEMINI_PRIMARY_LABEL, false),
+    LITE_AI(AiModelConfig.GEMINI_LITE_MODEL, AiModelConfig.GEMINI_LITE_LABEL, true),
     FREE_LOCAL(null, "Free CC", true),
 }
 

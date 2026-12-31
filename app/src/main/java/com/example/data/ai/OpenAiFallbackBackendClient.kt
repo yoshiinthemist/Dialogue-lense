@@ -428,6 +428,20 @@ class OpenAiFallbackBackendClient(
                 needsTranslation = true,
             )
         }
+        val syntheticPrior = priorContextLines.takeLast(4).mapIndexed { idx, line ->
+            DialogueEvent(
+                id = "prior_$idx",
+                startTimeMs = 0L,
+                endTimeMs = 0L,
+                sourceText = line,
+                translatedText = line,
+                speakerId = null,
+                speakerConfidence = 0.5f,
+                faceTrackId = null,
+                faceConfidence = 0f,
+                shotId = "shot_1",
+            )
+        }
         val effectiveSrc = detectedLang.ifBlank { sourceLanguage }.ifBlank { "Auto-Detect" }
         val trOutcome = executeDirectOpenAiResponsesTranslate(
             apiKey = secretKey,
@@ -435,7 +449,7 @@ class OpenAiFallbackBackendClient(
             sourceLanguage = effectiveSrc,
             targetLanguage = targetLanguage,
             glossary = glossary,
-            priorContextLines = emptyList(),
+            priorContextLines = syntheticPrior,
             capUsd = effectiveCap,
             currentSpentUsd = updatedSpent,
         )
@@ -883,11 +897,11 @@ class OpenAiFallbackBackendClient(
             val src = sourceLanguage.ifBlank { "Auto-Detect" }
             val tgt = targetLanguage.ifBlank { "English" }
             val instructions = listOf(
-                "You are translating unfinished video subtitle lines from $src into natural $tgt for spatial speech balloons.",
+                "You are localizing video dialogue from $src into natural, punchy $tgt for manga-style spatial speech balloons.",
                 "Rules:",
                 "1. Return ONLY valid JSON matching the schema.",
                 "2. Preserve every original caption id verbatim. Do NOT merge, split, drop, or reorder lines, and do NOT modify timestamps.",
-                "3. Keep naturalTranslation concise, accurate, and natural for subtitles.",
+                "3. Keep naturalTranslation lively, idiomatic, and concise for comic speech balloons—preserve casual vs. polite register, Japanese slang/colloquialisms, and honorific nuance instead of stiff literal phrasing.",
                 "4. Provide literalTranslation, romanization (empty string if source already uses Latin script), and optional 1-sentence culturalNote (empty string if none).",
             ).joinToString("\n")
 

@@ -76,9 +76,11 @@ class OnDeviceTranslatorService {
                 .build()
             val client = Translation.getClient(options)
             translator = client
-            withTimeout(30_000L) {
+            withTimeout(60_000L) {
                 val conditions = DownloadConditions.Builder().build()
                 client.downloadModelIfNeeded(conditions).awaitTask()
+            }
+            withTimeout(30_000L) {
                 val out = mutableMapOf<String, String>()
                 for (evt in events) {
                     val src = evt.sourceText.trim()

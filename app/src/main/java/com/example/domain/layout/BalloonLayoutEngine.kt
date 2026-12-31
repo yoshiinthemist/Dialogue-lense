@@ -243,9 +243,13 @@ class BalloonLayoutEngine {
             if (activated > 0 || deactivated > 0) {
                 stabilityDiagnostics.recordBubbleActivationDelta(activated, deactivated)
             }
-            // Clean committed state for expired cues so memory stays bounded
+            // Clean committed and smoothing state for expired cues so memory stays bounded
             for (expiredId in (lastActiveEventIds - currentActiveIds)) {
                 committedBodies.remove(expiredId)
+                smoothedPositions.remove(expiredId)
+                smoothedTailTargets.remove(expiredId)
+                lastShotIds.remove(expiredId)
+                lastTailWasLiveTracked.remove(expiredId)
             }
             lastActiveEventIds = currentActiveIds
         }
@@ -1603,20 +1607,26 @@ class BalloonLayoutEngine {
             }
         }
 
-        val smoothedRaw = applyTemporalSmoothing(
-            eventId = eventId,
-            shotId = sceneKey,
-            target = candidateCenter,
-            reducedMotion = styleSettings.reducedMotion,
-            forceResponsiveEdgeTracking = criticalInvalid,
-            movementSensitivity = styleSettings.movementSensitivity,
-        )
-        // Velocity-clamped gentle drift: cap single-frame displacement unless critically dodging a face
+        val smoothedRaw = if (!isGentleLocalFollow || criticalInvalid) {
+            // Once a major relocation clears hysteresis + cooldown, commit the destination cleanly
+            // so SpeechBalloonView's spring glides smoothly in one motion instead of lurching and freezing.
+            smoothedPositions[eventId] = candidateCenter
+            candidateCenter
+        } else {
+            applyTemporalSmoothing(
+                eventId = eventId,
+                shotId = sceneKey,
+                target = candidateCenter,
+                reducedMotion = styleSettings.reducedMotion,
+                forceResponsiveEdgeTracking = false,
+                movementSensitivity = styleSettings.movementSensitivity,
+            )
+        }
         val rawStepDist = hypot(
             (smoothedRaw.x - existing.center.x).toDouble(),
             (smoothedRaw.y - existing.center.y).toDouble(),
         ).toFloat()
-        val maxStep = if (criticalInvalid || styleSettings.reducedMotion) 0.18f else 0.022f
+        val maxStep = if (!isGentleLocalFollow || criticalInvalid || styleSettings.reducedMotion) 0.45f else 0.08f
         val smoothed = if (rawStepDist > maxStep && rawStepDist > 1e-4f) {
             val ratio = maxStep / rawStepDist
             val clamped = NormalizedPoint(

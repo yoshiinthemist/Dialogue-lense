@@ -261,19 +261,28 @@ class ProjectStore(private val context: Context) {
                     fos.flush()
                     runCatching { fos.fd.sync() }
                 }
-                try {
-                    Files.move(
-                        tmpFile.toPath(),
-                        targetFile.toPath(),
-                        StandardCopyOption.ATOMIC_MOVE,
-                        StandardCopyOption.REPLACE_EXISTING,
-                    )
-                } catch (_: AtomicMoveNotSupportedException) {
-                    Files.move(
-                        tmpFile.toPath(),
-                        targetFile.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING,
-                    )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    try {
+                        Files.move(
+                            tmpFile.toPath(),
+                            targetFile.toPath(),
+                            StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING,
+                        )
+                    } catch (_: AtomicMoveNotSupportedException) {
+                        Files.move(
+                            tmpFile.toPath(),
+                            targetFile.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING,
+                        )
+                    }
+                } else {
+                    if (targetFile.exists()) {
+                        targetFile.delete()
+                    }
+                    if (!tmpFile.renameTo(targetFile)) {
+                        tmpFile.copyTo(targetFile, overwrite = true)
+                    }
                 }
             } finally {
                 if (tmpFile.exists()) {
@@ -283,8 +292,11 @@ class ProjectStore(private val context: Context) {
         }
     }
 
+    private fun sanitizeProjectFileId(id: String): String =
+        id.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "project" }
+
     suspend fun saveProject(project: DialogueLensProject) = withContext(Dispatchers.IO) {
-        val file = File(projectsDir, "${project.id}.dlens.json")
+        val file = File(projectsDir, "${sanitizeProjectFileId(project.id)}.dlens.json")
         writeTextAtomically(file, projectAdapter.toJson(project))
     }
 

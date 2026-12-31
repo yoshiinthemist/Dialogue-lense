@@ -344,13 +344,16 @@ object SubtitleParser {
         speakers: List<com.example.data.model.Speaker> = emptyList(),
         includeSpeakerPrefixes: Boolean = false,
         translationMode: TranslationMode = TranslationMode.NATURAL,
+        offsetMs: Long = 0L,
     ): String {
         val sb = StringBuilder()
         events.sortedBy { it.startTimeMs }.forEachIndexed { idx, event ->
+            val start = (event.startTimeMs + offsetMs).coerceAtLeast(0L)
+            val end = (event.endTimeMs + offsetMs).coerceAtLeast(start + 100L)
             sb.append(idx + 1).append('\n')
-            sb.append(formatSrtTime(event.startTimeMs))
+            sb.append(formatSrtTime(start))
                 .append(" --> ")
-                .append(formatSrtTime(event.endTimeMs))
+                .append(formatSrtTime(end))
                 .append('\n')
             sb.append(formatExportLine(event, speakers, includeSpeakerPrefixes, translationMode))
                 .append("\n\n")
@@ -363,13 +366,16 @@ object SubtitleParser {
         speakers: List<com.example.data.model.Speaker> = emptyList(),
         includeSpeakerPrefixes: Boolean = false,
         translationMode: TranslationMode = TranslationMode.NATURAL,
+        offsetMs: Long = 0L,
     ): String {
         val sb = StringBuilder("WEBVTT\n\n")
         events.sortedBy { it.startTimeMs }.forEachIndexed { idx, event ->
+            val start = (event.startTimeMs + offsetMs).coerceAtLeast(0L)
+            val end = (event.endTimeMs + offsetMs).coerceAtLeast(start + 100L)
             sb.append(idx + 1).append('\n')
-            sb.append(formatVttTime(event.startTimeMs))
+            sb.append(formatVttTime(start))
                 .append(" --> ")
-                .append(formatVttTime(event.endTimeMs))
+                .append(formatVttTime(end))
                 .append('\n')
             sb.append(formatExportLine(event, speakers, includeSpeakerPrefixes, translationMode))
                 .append("\n\n")
@@ -389,12 +395,14 @@ object SubtitleParser {
                 speakers = project.speakers,
                 includeSpeakerPrefixes = includeSpeakerPrefixes,
                 translationMode = translationMode,
+                offsetMs = project.subtitleOffsetMs,
             )
             SubtitleExportFormat.VTT -> exportVtt(
                 events = project.dialogueEvents,
                 speakers = project.speakers,
                 includeSpeakerPrefixes = includeSpeakerPrefixes,
                 translationMode = translationMode,
+                offsetMs = project.subtitleOffsetMs,
             )
             SubtitleExportFormat.ASS -> exportAss(
                 if (translationMode == project.translationMode) {
@@ -509,7 +517,7 @@ object SubtitleParser {
         val baseFontSize = (playH * 0.042f).toInt().coerceIn(32, 64)
         project.speakers.forEach { spk ->
             val bgr = if (spk.hasDistinctCharacterName || spk.isLocked) {
-                assPaletteBgr[spk.accentIndex % assPaletteBgr.size]
+                assPaletteBgr[Math.floorMod(spk.accentIndex, assPaletteBgr.size)]
             } else {
                 "&H00B8A394" // Gray (#94A3B8) for unknown/undiscovered speakers
             }
@@ -523,15 +531,21 @@ object SubtitleParser {
         sb.appendLine("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text")
 
         layoutEngine.clearSmoothing()
+        val offsetMs = project.subtitleOffsetMs
         project.dialogueEvents.sortedBy { it.startTimeMs }.forEach { evt ->
             val midMs = (evt.startTimeMs + evt.endTimeMs) / 2L
             val placed = layoutEngine.computeLayout(project, midMs, project.styleSettings)
                 .firstOrNull { it.event.id == evt.id }
-            val startAss = formatAssTime(evt.startTimeMs)
-            val endAss = formatAssTime(evt.endTimeMs)
-            val rawText = evt.activeText(project.translationMode).replace("\n", "\\N")
+            val adjStart = (evt.startTimeMs + offsetMs).coerceAtLeast(0L)
+            val adjEnd = (evt.endTimeMs + offsetMs).coerceAtLeast(adjStart + 100L)
+            val startAss = formatAssTime(adjStart)
+            val endAss = formatAssTime(adjEnd)
+            val rawText = evt.activeText(project.translationMode)
+                .replace("{", "\\{")
+                .replace("}", "\\}")
+                .replace("\n", "\\N")
             val spk = project.speakers.firstOrNull { it.id == evt.speakerId }
-            val spkName = spk?.displayName ?: ""
+            val spkName = (spk?.displayName ?: "").replace(",", " ")
 
             if (evt.dialogueType == DialogueType.SOUND_DESCRIPTION) {
                 if (placed != null &&

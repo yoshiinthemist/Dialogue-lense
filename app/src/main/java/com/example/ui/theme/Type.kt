@@ -8,30 +8,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.example.R
 
+// Bundled font files are single-weight static TTFs; mapping only FontWeight.Normal lets
+// Android/Compose synthesize crisp Medium/SemiBold/Bold weights instead of rendering flat weight.
 val PlusJakartaSansFamily = FontFamily(
     Font(R.font.plus_jakarta_sans, FontWeight.Normal),
-    Font(R.font.plus_jakarta_sans, FontWeight.Medium),
-    Font(R.font.plus_jakarta_sans, FontWeight.SemiBold),
-    Font(R.font.plus_jakarta_sans, FontWeight.Bold),
 )
 
 val LexendFamily = FontFamily(
     Font(R.font.lexend, FontWeight.Normal),
-    Font(R.font.lexend, FontWeight.Medium),
-    Font(R.font.lexend, FontWeight.SemiBold),
-    Font(R.font.lexend, FontWeight.Bold),
 )
 
 val NunitoFamily = FontFamily(
     Font(R.font.nunito, FontWeight.Normal),
-    Font(R.font.nunito, FontWeight.Medium),
-    Font(R.font.nunito, FontWeight.SemiBold),
-    Font(R.font.nunito, FontWeight.Bold),
 )
 
 val JetBrainsMonoFamily = FontFamily(
     Font(R.font.jetbrains_mono, FontWeight.Normal),
-    Font(R.font.jetbrains_mono, FontWeight.Medium),
 )
 
 val DialogueLensTypography = Typography(

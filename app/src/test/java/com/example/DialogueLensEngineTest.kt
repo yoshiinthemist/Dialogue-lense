@@ -2493,7 +2493,7 @@ class DialogueLensEngineTest {
             quotaCircuitBreakerTripped = false,
         )
         assertEquals(com.example.domain.analysis.ScoutExecutionTier.BEST_AI, defaultTier)
-        assertEquals("gemini-3.8-flash", defaultTier.modelId)
+        assertEquals(com.example.data.ai.AiModelConfig.GEMINI_PRIMARY_MODEL, defaultTier.modelId)
         assertFalse(defaultTier.preferLite)
         assertTrue(
             com.example.domain.analysis.LookaheadWindowPlanner.shouldSkipUpfrontFreeCaptionSearch(
@@ -2505,7 +2505,7 @@ class DialogueLensEngineTest {
         // 2. Credit-dry cascade steps down cleanly: BEST_AI -> LITE_AI -> FREE_LOCAL
         val step1Fallback = com.example.domain.analysis.LookaheadWindowPlanner.nextFallbackTierOnQuotaError(defaultTier)
         assertEquals(com.example.domain.analysis.ScoutExecutionTier.LITE_AI, step1Fallback)
-        assertEquals("gemini-3.5-flash-lite", step1Fallback.modelId)
+        assertEquals(com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL, step1Fallback.modelId)
         assertTrue(step1Fallback.preferLite)
 
         val step2Fallback = com.example.domain.analysis.LookaheadWindowPlanner.nextFallbackTierOnQuotaError(step1Fallback)

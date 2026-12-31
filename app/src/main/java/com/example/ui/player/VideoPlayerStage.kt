@@ -191,6 +191,7 @@ fun VideoPlayerStage(
     scoutWebNavCommand: WebNavCommand? = null,
     onScoutWebNavChanged: (WebNavigationState) -> Unit = {},
     scoutSessionHolder: WebStreamSessionHolder? = null,
+    viewerWebStreamSessionHolder: WebStreamSessionHolder? = null,
     youtubeSessionHolder: YouTubeSessionHolder? = null,
     showScoutBrowserModal: Boolean = false,
     onScoutYouTubePlaybackState: (Long, Long, Boolean) -> Unit = { _, _, _ -> },
@@ -274,6 +275,11 @@ fun VideoPlayerStage(
         val density = LocalDensity.current
         val hostView = LocalView.current
         val liveFaceTracker = remember { LiveStageFaceTracker() }
+        androidx.compose.runtime.DisposableEffect(liveFaceTracker) {
+            onDispose {
+                liveFaceTracker.close()
+            }
+        }
         var stageBoundsInWindow by remember { mutableStateOf(Rect.Zero) }
         val latestTimeMs by rememberUpdatedState(currentTimeMs)
         val latestOnLiveFaces by rememberUpdatedState(onLiveFacesDetected)
@@ -399,6 +405,9 @@ fun VideoPlayerStage(
                                 view.player = exoPlayer
                             }
                         },
+                        onRelease = { view ->
+                            view.player = null
+                        },
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -455,6 +464,7 @@ fun VideoPlayerStage(
                         onPageMetadata = onWebStreamPageMetadata,
                         navCommand = viewerWebNavCommand,
                         onNavigationStateChange = onViewerWebNavChanged,
+                        sessionHolder = viewerWebStreamSessionHolder,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -539,6 +549,13 @@ fun VideoPlayerStage(
                         UnknownSpeakerGray
                     }
                 }
+                var lastLeftHue by remember { mutableStateOf(UnknownSpeakerGray) }
+                var lastRightHue by remember { mutableStateOf(UnknownSpeakerGray) }
+                var lastBehindHue by remember { mutableStateOf(UnknownSpeakerGray) }
+                if (leftHue != null) lastLeftHue = leftHue
+                if (rightHue != null) lastRightHue = rightHue
+                if (behindHue != null) lastBehindHue = behindHue
+
                 val glowSpec = if (project.styleSettings.reducedMotion) snap<Float>() else tween<Float>(220)
                 val leftAlpha by animateFloatAsState(if (leftHue != null) 1f else 0f, animationSpec = glowSpec, label = "offscreen_left_glow")
                 val rightAlpha by animateFloatAsState(if (rightHue != null) 1f else 0f, animationSpec = glowSpec, label = "offscreen_right_glow")
@@ -549,12 +566,12 @@ fun VideoPlayerStage(
                         val sideWidth = 56.dp.toPx()
                         val topHeight = 38.dp.toPx()
                         val edgeBarPx = 3.5.dp.toPx()
-                        if (leftHue != null && leftAlpha > 0.01f) {
+                        if (leftAlpha > 0.01f) {
                             drawRect(
                                 brush = Brush.horizontalGradient(
                                     colors = listOf(
-                                        leftHue.copy(alpha = 0.48f * leftAlpha),
-                                        leftHue.copy(alpha = 0.18f * leftAlpha),
+                                        lastLeftHue.copy(alpha = 0.48f * leftAlpha),
+                                        lastLeftHue.copy(alpha = 0.18f * leftAlpha),
                                         Color.Transparent,
                                     ),
                                     startX = 0f,
@@ -564,19 +581,19 @@ fun VideoPlayerStage(
                                 size = Size(sideWidth, size.height),
                             )
                             drawRoundRect(
-                                color = leftHue.copy(alpha = 0.90f * leftAlpha),
+                                color = lastLeftHue.copy(alpha = 0.90f * leftAlpha),
                                 topLeft = Offset(0f, size.height * 0.08f),
                                 size = Size(edgeBarPx, size.height * 0.84f),
                                 cornerRadius = CornerRadius(edgeBarPx, edgeBarPx),
                             )
                         }
-                        if (rightHue != null && rightAlpha > 0.01f) {
+                        if (rightAlpha > 0.01f) {
                             drawRect(
                                 brush = Brush.horizontalGradient(
                                     colors = listOf(
                                         Color.Transparent,
-                                        rightHue.copy(alpha = 0.18f * rightAlpha),
-                                        rightHue.copy(alpha = 0.48f * rightAlpha),
+                                        lastRightHue.copy(alpha = 0.18f * rightAlpha),
+                                        lastRightHue.copy(alpha = 0.48f * rightAlpha),
                                     ),
                                     startX = size.width - sideWidth,
                                     endX = size.width,
@@ -585,18 +602,18 @@ fun VideoPlayerStage(
                                 size = Size(sideWidth, size.height),
                             )
                             drawRoundRect(
-                                color = rightHue.copy(alpha = 0.90f * rightAlpha),
+                                color = lastRightHue.copy(alpha = 0.90f * rightAlpha),
                                 topLeft = Offset(size.width - edgeBarPx, size.height * 0.08f),
                                 size = Size(edgeBarPx, size.height * 0.84f),
                                 cornerRadius = CornerRadius(edgeBarPx, edgeBarPx),
                             )
                         }
-                        if (behindHue != null && behindAlpha > 0.01f) {
+                        if (behindAlpha > 0.01f) {
                             drawRect(
                                 brush = Brush.verticalGradient(
                                     colors = listOf(
-                                        behindHue.copy(alpha = 0.38f * behindAlpha),
-                                        behindHue.copy(alpha = 0.12f * behindAlpha),
+                                        lastBehindHue.copy(alpha = 0.38f * behindAlpha),
+                                        lastBehindHue.copy(alpha = 0.12f * behindAlpha),
                                         Color.Transparent,
                                     ),
                                     startY = 0f,
@@ -606,7 +623,7 @@ fun VideoPlayerStage(
                                 size = Size(size.width, topHeight),
                             )
                             drawRoundRect(
-                                color = behindHue.copy(alpha = 0.85f * behindAlpha),
+                                color = lastBehindHue.copy(alpha = 0.85f * behindAlpha),
                                 topLeft = Offset(size.width * 0.14f, 0f),
                                 size = Size(size.width * 0.72f, edgeBarPx),
                                 cornerRadius = CornerRadius(edgeBarPx, edgeBarPx),
@@ -1427,7 +1444,11 @@ private fun FloatingQuickSpeakerPicker(
                 .padding(horizontal = 10.dp, vertical = 10.dp)
                 .widthIn(max = 460.dp)
                 .fillMaxWidth()
-                .clickable(enabled = false) {}
+                .clickable(
+                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                )
                 .testTag("floating_quick_speaker_picker"),
         ) {
             Column(
@@ -1467,6 +1488,22 @@ private fun FloatingQuickSpeakerPicker(
                             contentDescription = "Close speaker picker and resume",
                             tint = Color.White.copy(alpha = 0.78f),
                             modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+
+                if (event.culturalNote.isNotBlank()) {
+                    Surface(
+                        color = LensAmber.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, LensAmber.copy(alpha = 0.42f)),
+                        modifier = Modifier.fillMaxWidth().testTag("quick_picker_cultural_note"),
+                    ) {
+                        Text(
+                            text = "文化 Note: ${event.culturalNote}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFFDE68A),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                         )
                     }
                 }

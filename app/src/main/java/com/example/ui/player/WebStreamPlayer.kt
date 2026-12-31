@@ -11,6 +11,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -30,6 +31,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.domain.analysis.RedirectDecision
 import com.example.domain.analysis.SniffedWebMediaStream
 import com.example.domain.analysis.WebNavAction
@@ -38,9 +42,9 @@ import com.example.domain.analysis.WebNavigationGuard
 import com.example.domain.analysis.WebNavigationState
 
 /**
- * Holds a single live WebView session so an instance (such as the background Scout WebView)
- * can be seamlessly reparented between a hidden/PiP viewport and an interactive full-width modal
- * without dropping cookies, page history, <video> buffers, or audio/caption hooks.
+ * Holds a single live WebView session so an instance (viewer or background Scout WebView)
+ * can be seamlessly reparented across tabs, fullscreen theater, orientation changes, and
+ * modal inspectors without dropping cookies, page history, <video> buffers, or audio/caption hooks.
  */
 @Stable
 class WebStreamSessionHolder {
@@ -56,14 +60,16 @@ class WebStreamSessionHolder {
     internal var lastHandledNavSeq: Int = 0
     internal var isolateVideoInViewport: Boolean = true
     internal var desiredMuted: Boolean = false
-    internal var lastSniffedMediaUrl: String = ""
-    internal var lastSniffedHeaderCount: Int = 0
+    @Volatile internal var lastSniffedMediaUrl: String = ""
+    @Volatile internal var lastSniffedHeaderCount: Int = 0
 
+    private val allowedHostsLock = Any()
     internal val temporarilyAllowedHosts = mutableMapOf<String, Long>()
-    internal var navState: WebNavigationState = WebNavigationState()
-    internal var lastCleanVideoUrl: String = ""
+    @Volatile internal var navState: WebNavigationState = WebNavigationState()
+    @Volatile internal var lastCleanVideoUrl: String = ""
     internal var lastBounceAtMs: Long = 0L
     internal var lastEarlyInjectAtMs: Long = 0L
+    internal var renderCrashReloadNonce by mutableStateOf(0)
 
     internal var playbackCallback: (Long, Long, Boolean) -> Unit = { _, _, _ -> }
     internal var captionsCallback: (String) -> Unit = {}
@@ -73,28 +79,32 @@ class WebStreamSessionHolder {
     internal var metadataCallback: (String, String, String) -> Unit = { _, _, _ -> }
     internal var navStateCallback: (WebNavigationState) -> Unit = {}
 
-    fun activeAllowedHostsSnapshot(nowMs: Long = SystemClock.elapsedRealtime()): Set<String> {
-        temporarilyAllowedHosts.entries.removeAll { it.value < nowMs }
-        return temporarilyAllowedHosts.keys.toSet()
-    }
+    fun activeAllowedHostsSnapshot(nowMs: Long = SystemClock.elapsedRealtime()): Set<String> =
+        synchronized(allowedHostsLock) {
+            temporarilyAllowedHosts.entries.removeAll { it.value < nowMs }
+            temporarilyAllowedHosts.keys.toSet()
+        }
 
     fun allowHostTemporarily(rawHost: String, durationMs: Long = 25_000L) {
         val clean = rawHost.trim().lowercase()
         if (clean.isEmpty()) return
         val expiry = SystemClock.elapsedRealtime() + durationMs
-        temporarilyAllowedHosts[clean] = expiry
-        val reg = WebNavigationGuard.registrableDomain(clean)
-        if (reg.isNotEmpty()) {
-            temporarilyAllowedHosts[reg] = expiry
+        synchronized(allowedHostsLock) {
+            temporarilyAllowedHosts[clean] = expiry
+            val reg = WebNavigationGuard.registrableDomain(clean)
+            if (reg.isNotEmpty()) {
+                temporarilyAllowedHosts[reg] = expiry
+            }
         }
     }
 
     fun dispose() {
         webView?.apply {
             (parent as? ViewGroup)?.removeView(this)
-            removeJavascriptInterface("DialogueLensWeb")
-            stopLoading()
-            destroy()
+            runCatching { removeJavascriptInterface("DialogueLensWeb") }
+            runCatching { stopLoading() }
+            runCatching { onPause() }
+            runCatching { destroy() }
         }
         webView = null
         loadedSeedUrl = null
@@ -105,7 +115,7 @@ class WebStreamSessionHolder {
         desiredPlaying = false
         lastHandledSeekSeq = 0
         lastAppliedSeekGeneration = -1L
-        temporarilyAllowedHosts.clear()
+        synchronized(allowedHostsLock) { temporarilyAllowedHosts.clear() }
         navState = WebNavigationState()
     }
 }
@@ -151,6 +161,7 @@ fun WebStreamPlayer(
     holder.navStateCallback = onNavigationStateChange
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val lifecycleOwner = LocalLifecycleOwner.current
     val effectiveMuted = isMuted || isScoutInstance
     holder.desiredMuted = effectiveMuted
 
@@ -159,6 +170,32 @@ fun WebStreamPlayer(
             onDispose {
                 holder.dispose()
             }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, holder) {
+        val observer = LifecycleEventObserver { _, event ->
+            val wv = holder.webView ?: return@LifecycleEventObserver
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    runCatching {
+                        wv.evaluateJavascript("window.dlWebPause && window.dlWebPause();", null)
+                        wv.onPause()
+                        wv.pauseTimers()
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    runCatching {
+                        wv.resumeTimers()
+                        wv.onResume()
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -264,7 +301,24 @@ fun WebStreamPlayer(
             container
         },
         update = { container ->
-            val webView = holder.webView ?: return@AndroidView
+            // Subscribe to renderer crash recovery nonce so WebView is recreated cleanly on crash
+            val crashNonce = holder.renderCrashReloadNonce
+            val webView = holder.webView ?: createGuardedWebView(
+                context = container.context,
+                holder = holder,
+                isScoutInstance = isScoutInstance,
+                seedUrlProvider = { latestSeedUrl },
+                mainHandler = mainHandler,
+            ).also {
+                holder.webView = it
+                if (crashNonce > 0) {
+                    val reloadUrl = holder.lastCleanVideoUrl.ifBlank { webUrl }
+                    if (reloadUrl.isNotBlank()) {
+                        holder.loadedSeedUrl = webUrl
+                        it.loadUrl(reloadUrl)
+                    }
+                }
+            }
             attachWebViewToContainer(webView, container)
             if (holder.bridgeReady) {
                 val flag = if (isolateVideoInViewport) "true" else "false"
@@ -810,6 +864,29 @@ private fun createGuardedWebView(
                         )
                     }
                 }
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?,
+            ): Boolean {
+                mainHandler.post {
+                    if (holder.webView === view) {
+                        val lastUrl = holder.lastCleanVideoUrl.ifBlank { seedUrlProvider() }
+                        holder.dispose()
+                        holder.loadedSeedUrl = null
+                        holder.lastCleanVideoUrl = lastUrl
+                        updateNavState { cur ->
+                            cur.copy(
+                                isLoading = true,
+                                hasActiveVideo = false,
+                                playbackDiagnostic = "WebView renderer restarted — reloading stream",
+                            )
+                        }
+                        holder.renderCrashReloadNonce++
+                    }
+                }
+                return true
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {

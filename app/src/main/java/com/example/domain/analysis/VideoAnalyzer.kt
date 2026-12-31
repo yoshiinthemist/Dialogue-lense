@@ -54,8 +54,26 @@ class VideoAnalyzer(private val context: Context) {
         .setMinFaceSize(0.08f)
         .build()
 
-    private val faceDetector by lazy { FaceDetection.getClient(detectorOptions) }
-    private val textRecognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+    private var faceDetectorInitialized = false
+    private var textRecognizerInitialized = false
+
+    private val faceDetector by lazy {
+        faceDetectorInitialized = true
+        FaceDetection.getClient(detectorOptions)
+    }
+    private val textRecognizer by lazy {
+        textRecognizerInitialized = true
+        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
+
+    fun close() {
+        if (faceDetectorInitialized) {
+            runCatching { faceDetector.close() }
+        }
+        if (textRecognizerInitialized) {
+            runCatching { textRecognizer.close() }
+        }
+    }
 
     suspend fun extractMetadata(uri: Uri): VideoMetadataResult = withContext(Dispatchers.IO) {
         val retriever = MediaMetadataRetriever()
@@ -64,10 +82,19 @@ class VideoAnalyzer(private val context: Context) {
         var durationMs = 0L
         try {
             retriever.setDataSource(context, uri)
-            width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+            val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
                 ?.toIntOrNull()?.coerceAtLeast(1) ?: 1920
-            height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+            val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
                 ?.toIntOrNull()?.coerceAtLeast(1) ?: 1080
+            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                ?.toIntOrNull() ?: 0
+            if (rotation == 90 || rotation == 270) {
+                width = rawH
+                height = rawW
+            } else {
+                width = rawW
+                height = rawH
+            }
             durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
         } catch (e: Exception) {

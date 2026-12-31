@@ -92,6 +92,8 @@ class SubtitleFallbackOrchestrator(
         var preferLite = startPreferLite
         var geminiQuotaHit = false
         var activeProvider = TranslationProvider.GEMINI
+        var lastErrorMessage: String? = null
+        var failedChunkCount = 0
 
         while (offset < unfinished.size && !geminiQuotaHit) {
             if (!canContinue()) {
@@ -121,6 +123,8 @@ class SubtitleFallbackOrchestrator(
                     continue
                 }
                 // Even a 1-line chunk exceeded output tokens; skip without tripping OpenAI fallback.
+                failedChunkCount++
+                lastErrorMessage = res.exceptionOrNull()?.message
                 offset = end
                 continue
             }
@@ -140,6 +144,8 @@ class SubtitleFallbackOrchestrator(
                         currentBatchSize = (chunk.size / 2).coerceAtLeast(1)
                         continue
                     }
+                    failedChunkCount++
+                    lastErrorMessage = res.exceptionOrNull()?.message
                     offset = end
                     continue
                 }
@@ -160,6 +166,20 @@ class SubtitleFallbackOrchestrator(
                         message = err.message ?: "Translation halted.",
                     )
                 }
+                // Missing/invalid Gemini key: immediately fall through to OpenAI if enabled, else report error
+                if (TranslationAiService.isAuthOrKeyError(err)) {
+                    if (policy.openAiFallbackEnabled && openAiBackendClient.isFallbackTargetAvailable(policy.backendUrl)) {
+                        geminiQuotaHit = true
+                        break
+                    }
+                    return SubtitleBatchExecutionOutcome.FailedOrCancelled(
+                        providerUsed = activeProvider,
+                        translatedCount = translatedById.size,
+                        message = err?.message ?: "Gemini API key not configured.",
+                    )
+                }
+                failedChunkCount++
+                lastErrorMessage = err?.message
                 offset = end
                 continue
             }
@@ -174,14 +194,26 @@ class SubtitleFallbackOrchestrator(
         }
 
         if (!geminiQuotaHit) {
+            if (failedChunkCount > 0 && translatedById.isEmpty()) {
+                return SubtitleBatchExecutionOutcome.FailedOrCancelled(
+                    providerUsed = TranslationProvider.GEMINI,
+                    translatedCount = 0,
+                    message = lastErrorMessage ?: "Gemini translation failed for all chunks.",
+                )
+            }
             return SubtitleBatchExecutionOutcome.Completed(
                 providerUsed = TranslationProvider.GEMINI,
                 translatedCount = translatedById.size,
+                statusMessage = if (failedChunkCount > 0) {
+                    "Translated ${translatedById.size}/${unfinished.size} lines ($failedChunkCount chunk(s) failed)."
+                } else {
+                    null
+                },
             )
         }
 
         val remainingUnfinished = OpenAiFallbackBackendClient.filterUnfinishedSubtitleEvents(
-            unfinished.subList(offset, unfinished.size)
+            unfinished.filter { it.id !in translatedById }
         )
         if (remainingUnfinished.isEmpty()) {
             return SubtitleBatchExecutionOutcome.Completed(

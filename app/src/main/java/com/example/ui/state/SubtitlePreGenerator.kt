@@ -1132,7 +1132,7 @@ class SubtitlePreGenerator(
 
             val chunkDurationMs = (chunk.endMs - chunk.startMs).coerceAtLeast(1_000L)
             var chunkRes = scoutHeartbeatService.executeWithBackoffRetry(
-                modelName = activeTier.modelId ?: "gemini-3.5-flash-lite",
+                modelName = activeTier.modelId ?: com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL,
                 maxRetries = 3,
                 onWarmToken = { awaitWarmAppCheckToken(forceRefresh = true, timeoutMs = 4_000L) },
                 shouldContinue = { canContinueCloud() },
@@ -1154,7 +1154,7 @@ class SubtitlePreGenerator(
             ) {
                 activeTier = LookaheadWindowPlanner.nextFallbackTierOnQuotaError(activeTier)
                 chunkRes = scoutHeartbeatService.executeWithBackoffRetry(
-                    modelName = activeTier.modelId ?: "gemini-3.5-flash-lite",
+                    modelName = activeTier.modelId ?: com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL,
                     maxRetries = 2,
                     onWarmToken = { awaitWarmAppCheckToken(forceRefresh = true, timeoutMs = 4_000L) },
                     shouldContinue = { canContinueCloud() },
@@ -1326,7 +1326,7 @@ class SubtitlePreGenerator(
     ): DialogueLensProject {
         val src = project.sourceLanguage
         val tgt = project.targetLanguage
-        if (src.equals(tgt, ignoreCase = true) || src.equals("Auto-Detect", ignoreCase = true)) {
+        if (!src.equals("Auto-Detect", ignoreCase = true) && src.equals(tgt, ignoreCase = true)) {
             return project
         }
         val translatable = project.dialogueEvents.filter { it.sourceText.isNotBlank() }
@@ -1359,7 +1359,7 @@ class SubtitlePreGenerator(
                 }
             )
             val outcome = fallbackOrchestrator.translateSubtitleBatches(
-                events = uncached.take(45),
+                events = uncached,
                 sourceLanguage = src,
                 targetLanguage = tgt,
                 glossary = project.glossary,
@@ -1408,7 +1408,6 @@ class SubtitlePreGenerator(
 
         val stillUncached = uncached.filter { it.id !in cachedUpdates }
         if (stillUncached.isNotEmpty() &&
-            (!policy.openAiFallbackEnabled || quotaSaverMode == QuotaSaverMode.ZERO_CLOUD) &&
             onDeviceTranslator.canTranslateOffline(src, tgt)
         ) {
             onStatus("Translating ${stillUncached.size} lines offline into $tgt via ML Kit ($0)...")

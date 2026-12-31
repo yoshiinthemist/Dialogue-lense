@@ -149,9 +149,18 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     private val layoutEngine = BalloonLayoutEngine()
     private val contextEngine = HierarchicalContextEngine()
     private val autoSelfHealDetector = AutoSelfHealDetector()
-    private val translationAiService = TranslationAiService()
+    private val apiKeyVault = com.example.data.ai.ApiKeyVault(
+        context = appContext,
+        buildConfigGeminiKey = { BuildConfig.GEMINI_API_KEY },
+        buildConfigOpenAiKey = { BuildConfig.OPENAI_API_KEY },
+    )
+    private val translationAiService = TranslationAiService(
+        geminiClient = com.example.data.ai.GeminiRestClient(
+            apiKeyProvider = { apiKeyVault.getEffectiveGeminiApiKey() },
+        ),
+    )
     private val openAiFallbackClient = OpenAiFallbackBackendClient(
-        secretsApiKeyProvider = { BuildConfig.OPENAI_API_KEY },
+        secretsApiKeyProvider = { apiKeyVault.getEffectiveOpenAiApiKey() },
     )
     private val subtitleFallbackOrchestrator = SubtitleFallbackOrchestrator(openAiFallbackClient)
     private val scoutHeartbeatService = ScoutHeartbeatService(
@@ -1121,7 +1130,97 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             }
         }
 
+        viewModelScope.launch {
+            apiKeyVault.snapshot.collect { snap ->
+                _uiState.update { cur ->
+                    cur.copy(
+                        apiKeySnapshot = snap,
+                        openAiBackendConfigured = cur.openAiBackendConfigured || snap.hasOpenAiKey,
+                    )
+                }
+            }
+        }
+
         startPlaybackTicker()
+    }
+
+    fun saveGeminiApiKey(rawKey: String) {
+        apiKeyVault.setGeminiApiKey(rawKey)
+        quotaCircuitBreakerTripped = false
+        downgradedToLiteForStream = false
+        val snap = apiKeyVault.snapshot.value
+        _uiState.update {
+            it.copy(
+                apiKeySnapshot = snap,
+                geminiConnectionStatus = if (snap.hasGeminiKey) "Key saved (${snap.geminiKeyMask}). Tap Test to verify." else "Gemini key cleared.",
+                statusBanner = if (snap.hasGeminiKey) "Gemini API key saved securely on device." else "Gemini API key removed.",
+            )
+        }
+    }
+
+    fun saveOpenAiApiKey(rawKey: String) {
+        apiKeyVault.setOpenAiApiKey(rawKey)
+        val snap = apiKeyVault.snapshot.value
+        if (snap.hasOpenAiKey) {
+            viewModelScope.launch {
+                val cur = _uiState.value
+                projectStore.saveOpenAiFallbackPreferences(
+                    enabled = true,
+                    backendUrl = cur.openAiBackendUrl,
+                    spendingCapUsd = cur.openAiSpendingCapUsd,
+                    explicitOverride = true,
+                    allowSecretWithoutUrl = true,
+                )
+            }
+        }
+        _uiState.update {
+            it.copy(
+                apiKeySnapshot = snap,
+                openAiBackendConfigured = snap.hasOpenAiKey || it.openAiBackendUrl.isNotBlank(),
+                openAiFallbackEnabled = if (snap.hasOpenAiKey) true else it.openAiFallbackEnabled,
+                openAiFallbackStatusMessage = if (snap.hasOpenAiKey) {
+                    "OpenAI API key saved (${snap.openAiKeyMask}) — ready with $${String.format(java.util.Locale.US, "%.2f", it.openAiSpendingCapUsd)} cap."
+                } else {
+                    "OpenAI API key cleared."
+                },
+                statusBanner = if (snap.hasOpenAiKey) "OpenAI API key saved securely on device." else "OpenAI API key removed.",
+            )
+        }
+    }
+
+    fun setPrimaryAiProvider(provider: com.example.data.ai.PrimaryAiProvider) {
+        apiKeyVault.setPrimaryProvider(provider)
+        quotaCircuitBreakerTripped = false
+        _uiState.update {
+            it.copy(
+                apiKeySnapshot = apiKeyVault.snapshot.value,
+                statusBanner = "Primary AI provider: ${provider.label}",
+            )
+        }
+    }
+
+    fun testGeminiConnection() {
+        if (_uiState.value.isTestingGeminiConnection) return
+        _uiState.update {
+            it.copy(
+                isTestingGeminiConnection = true,
+                geminiConnectionStatus = "Testing Gemini API connection...",
+            )
+        }
+        viewModelScope.launch {
+            val res = translationAiService.testConnection()
+            _uiState.update { cur ->
+                val msg = res.fold(
+                    onSuccess = { it },
+                    onFailure = { err -> err.message ?: "Gemini connection failed." },
+                )
+                cur.copy(
+                    isTestingGeminiConnection = false,
+                    geminiConnectionStatus = msg,
+                    statusBanner = msg,
+                )
+            }
+        }
     }
 
     fun setQuotaSaverMode(mode: QuotaSaverMode) {
@@ -1133,7 +1232,11 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 _uiState.value.scoutHeartbeat.status == ScoutHeartbeatStatus.IDLE
             ) {
                 scoutHeartbeatService.resetForNewStream(
-                    if (mode == QuotaSaverMode.PRO_ACCURACY) "gemini-3.8-flash" else "gemini-3.5-flash-lite"
+                    if (mode == QuotaSaverMode.PRO_ACCURACY) {
+                        com.example.data.ai.AiModelConfig.GEMINI_PRIMARY_MODEL
+                    } else {
+                        com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL
+                    }
                 )
             }
         } else {
@@ -3145,8 +3248,12 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     private fun canUseOpenAiAudioFallback(): Boolean {
         val st = _uiState.value
+        val providerPref = apiKeyVault.getPrimaryProvider()
+        val openAiAllowed = st.openAiFallbackEnabled ||
+            providerPref == com.example.data.ai.PrimaryAiProvider.OPENAI_PRIMARY
         return st.quotaSaverMode != QuotaSaverMode.ZERO_CLOUD &&
-            st.openAiFallbackEnabled &&
+            providerPref != com.example.data.ai.PrimaryAiProvider.GEMINI_ONLY &&
+            openAiAllowed &&
             !st.openAiCapReached &&
             openAiFallbackClient.hasUsableSecretsKey()
     }
@@ -3169,12 +3276,21 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 modelLabel = "none",
             )
         }
-        val fallbackModel = if (preferLiteModel) "gemini-3.5-flash-lite" else "gemini-3.8-flash"
+        val providerPref = apiKeyVault.getPrimaryProvider()
+        val fallbackModel = if (preferLiteModel) {
+            com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL
+        } else {
+            com.example.data.ai.AiModelConfig.GEMINI_PRIMARY_MODEL
+        }
         var lastGeminiError: Throwable? = null
         var emptyResult: AiAudioTranscriptionResult? = null
         var modelUsed = fallbackModel
 
-        if (!quotaCircuitBreakerTripped) {
+        val shouldTryGeminiFirst = providerPref != com.example.data.ai.PrimaryAiProvider.OPENAI_PRIMARY &&
+            !quotaCircuitBreakerTripped &&
+            translationAiService.hasConfiguredGeminiKey()
+
+        if (shouldTryGeminiFirst) {
             val geminiRes = translationAiService.transcribeAndTranslateAudioDetailed(
                 wavBytes = audioBytes,
                 chunkStartMs = chunkStartMs,
@@ -3195,7 +3311,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 ) {
                     return AudioSliceAsrAttempt(
                         result = Result.success(detailed),
-                        providerLabel = "Firebase AI Logic",
+                        providerLabel = "Gemini Direct API",
                         modelLabel = modelUsed,
                     )
                 }
@@ -3206,10 +3322,21 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                     quotaCircuitBreakerTripped = true
                 }
             }
+        } else if (providerPref == com.example.data.ai.PrimaryAiProvider.GEMINI_ONLY &&
+            !translationAiService.hasConfiguredGeminiKey()
+        ) {
+            lastGeminiError = com.example.data.ai.MissingApiKeyException(
+                "Add your Gemini API key in Settings → AI Providers to transcribe live audio."
+            )
         }
 
         if (canUseOpenAiAudioFallback()) {
             val policy = currentFallbackPolicy()
+            val openAiProviderLabel = if (providerPref == com.example.data.ai.PrimaryAiProvider.OPENAI_PRIMARY) {
+                "OpenAI Direct API"
+            } else {
+                "OpenAI Fallback"
+            }
             when (
                 val openAiOutcome = openAiFallbackClient.transcribeAudioChunk(
                     audioBytes = audioBytes,
@@ -3241,15 +3368,15 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                         },
                         noSpeechConfirmed = openAiOutcome.cues.isEmpty(),
                         diagnosticNote = if (openAiOutcome.usedTranslation) {
-                            "OpenAI Whisper + GPT fallback"
+                            "OpenAI Whisper + GPT localization"
                         } else {
-                            "OpenAI Whisper fallback"
+                            "OpenAI Whisper transcription"
                         },
                         modelUsed = openAiOutcome.model,
                     )
                     return AudioSliceAsrAttempt(
                         result = Result.success(detailed),
-                        providerLabel = "OpenAI Fallback",
+                        providerLabel = openAiProviderLabel,
                         modelLabel = openAiOutcome.model,
                     )
                 }
@@ -3265,7 +3392,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                     }
                     return AudioSliceAsrAttempt(
                         result = Result.failure(IllegalStateException(openAiOutcome.reason)),
-                        providerLabel = "OpenAI Fallback",
+                        providerLabel = openAiProviderLabel,
                         modelLabel = OpenAiFallbackBackendClient.DEFAULT_OPENAI_TRANSCRIPTION_MODEL,
                     )
                 }
@@ -3274,11 +3401,10 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                     val reason = when (openAiOutcome) {
                         is OpenAiAudioTranscriptionOutcome.Unauthorized -> openAiOutcome.reason
                         is OpenAiAudioTranscriptionOutcome.Error -> openAiOutcome.reason
-                        else -> "OpenAI fallback error"
                     }
                     return AudioSliceAsrAttempt(
                         result = Result.failure(lastGeminiError ?: IllegalStateException(reason)),
-                        providerLabel = "OpenAI Fallback",
+                        providerLabel = openAiProviderLabel,
                         modelLabel = OpenAiFallbackBackendClient.DEFAULT_OPENAI_TRANSCRIPTION_MODEL,
                     )
                 }
@@ -3289,7 +3415,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         if (emptyResult != null) {
             return AudioSliceAsrAttempt(
                 result = Result.success(emptyResult),
-                providerLabel = "Firebase AI Logic",
+                providerLabel = "Gemini Direct API",
                 modelLabel = modelUsed,
             )
         }
@@ -5786,7 +5912,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         lookaheadJob?.cancel()
         downgradedToLiteForStream = false
         scoutHeartbeatService.resetForNewStream(
-            if (_uiState.value.quotaSaverMode == QuotaSaverMode.PRO_ACCURACY) "gemini-3.8-flash" else "gemini-3.5-flash-lite"
+            if (_uiState.value.quotaSaverMode == QuotaSaverMode.PRO_ACCURACY) com.example.data.ai.AiModelConfig.GEMINI_PRIMARY_MODEL else com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL
         )
         scoutHeartbeatService.setZeroCloudPaused(_uiState.value.quotaSaverMode == QuotaSaverMode.ZERO_CLOUD)
         _uiState.update { it.copy(scoutCaptionState = ScoutCaptionState.Idle) }
@@ -6801,7 +6927,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                             Result.failure(IllegalStateException("429 RESOURCE_EXHAUSTED Gemini quota exhausted"))
                         } else {
                             scoutHeartbeatService.executeWithBackoffRetry(
-                                modelName = if (useLite) "gemini-3.5-flash-lite" else "gemini-3.8-flash",
+                                modelName = if (useLite) com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL else com.example.data.ai.AiModelConfig.GEMINI_PRIMARY_MODEL,
                                 maxRetries = 2,
                                 onWarmToken = {
                                     com.example.data.ai.awaitWarmAppCheckToken(forceRefresh = true, timeoutMs = 4_000L)
@@ -7124,7 +7250,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 for ((idx, chunk) in chunks.withIndex()) {
                     if (!canInvokeCloudAi(requestCtx, enforceBoundary = false)) break
                     var result = scoutHeartbeatService.executeWithBackoffRetry(
-                        modelName = activeTier.modelId ?: "gemini-3.5-flash-lite",
+                        modelName = activeTier.modelId ?: com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL,
                         maxRetries = 2,
                         onWarmToken = {
                             com.example.data.ai.awaitWarmAppCheckToken(forceRefresh = true, timeoutMs = 4_000L)
@@ -7156,7 +7282,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                         activeTier = ScoutExecutionTier.LITE_AI
                         downgradedToLiteForStream = true
                         result = scoutHeartbeatService.executeWithBackoffRetry(
-                            modelName = activeTier.modelId ?: "gemini-3.5-flash-lite",
+                            modelName = activeTier.modelId ?: com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL,
                             maxRetries = 2,
                             onWarmToken = {
                                 com.example.data.ai.awaitWarmAppCheckToken(forceRefresh = true, timeoutMs = 4_000L)
@@ -8238,7 +8364,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 ) {
                     var asrRes: Result<AiAudioTranscriptionResult> = if (!quotaCircuitBreakerTripped) {
                         scoutHeartbeatService.executeWithBackoffRetry(
-                            modelName = activeTier.modelId ?: "gemini-3.5-flash-lite",
+                            modelName = activeTier.modelId ?: com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL,
                             maxRetries = 3,
                             onWarmToken = {
                                 com.example.data.ai.awaitWarmAppCheckToken(forceRefresh = true, timeoutMs = 4_000L)
@@ -8298,7 +8424,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                         downgradedToLiteForStream = true
                         coverageLedger.recordQuotaFallbackTransition()
                         asrRes = scoutHeartbeatService.executeWithBackoffRetry(
-                            modelName = activeTier.modelId ?: "gemini-3.5-flash-lite",
+                            modelName = activeTier.modelId ?: com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL,
                             maxRetries = 2,
                             onWarmToken = {
                                 com.example.data.ai.awaitWarmAppCheckToken(forceRefresh = true, timeoutMs = 4_000L)
@@ -8521,7 +8647,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                                     Result.failure(IllegalStateException("429 RESOURCE_EXHAUSTED Gemini quota exhausted"))
                                 } else {
                                     scoutHeartbeatService.executeWithBackoffRetry(
-                                        modelName = if (useLite) "gemini-3.5-flash-lite" else (activeTier.modelId ?: "gemini-3.8-flash"),
+                                        modelName = if (useLite) com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL else (activeTier.modelId ?: com.example.data.ai.AiModelConfig.GEMINI_PRIMARY_MODEL),
                                         maxRetries = 2,
                                         shouldContinue = {
                                             canInvokeCloudAi(winRequestCtx, nextWin.startMs, nextWin.endMs, enforceBoundary = true)
@@ -8806,7 +8932,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         downgradedToLiteForStream = false
         pendingWebTimedTextFallback = null
         scoutHeartbeatService.resetForNewStream(
-            if (_uiState.value.quotaSaverMode == QuotaSaverMode.PRO_ACCURACY) "gemini-3.8-flash" else "gemini-3.5-flash-lite"
+            if (_uiState.value.quotaSaverMode == QuotaSaverMode.PRO_ACCURACY) com.example.data.ai.AiModelConfig.GEMINI_PRIMARY_MODEL else com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL
         )
         scoutHeartbeatService.setZeroCloudPaused(_uiState.value.quotaSaverMode == QuotaSaverMode.ZERO_CLOUD)
         lastScoutSeekSentAtMs = 0L
@@ -10627,7 +10753,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         downgradedToLiteForStream = false
         pendingWebTimedTextFallback = null
         scoutHeartbeatService.resetForNewStream(
-            if (_uiState.value.quotaSaverMode == QuotaSaverMode.PRO_ACCURACY) "gemini-3.8-flash" else "gemini-3.5-flash-lite"
+            if (_uiState.value.quotaSaverMode == QuotaSaverMode.PRO_ACCURACY) com.example.data.ai.AiModelConfig.GEMINI_PRIMARY_MODEL else com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL
         )
         scoutHeartbeatService.setZeroCloudPaused(_uiState.value.quotaSaverMode == QuotaSaverMode.ZERO_CLOUD)
         _uiState.update { it.copy(scoutCaptionState = ScoutCaptionState.Idle) }
@@ -11756,6 +11882,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         speakerToastJob?.cancel()
         introJob?.cancel()
         lookaheadJob?.cancel()
+        runCatching { videoAnalyzer.close() }
         exoPlayer.release()
     }
 }

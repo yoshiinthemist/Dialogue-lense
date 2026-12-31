@@ -1036,6 +1036,9 @@ class TranscriptCoverageLedger(
                 if (iv.startMs > last.startMs) {
                     flat[flat.lastIndex] = last.copy(endMs = iv.startMs)
                     flat.add(iv)
+                    if (iv.endMs < last.endMs) {
+                        flat.add(last.copy(startMs = iv.endMs))
+                    }
                 } else {
                     if (iv.endMs < last.endMs) {
                         flat[flat.lastIndex] = iv

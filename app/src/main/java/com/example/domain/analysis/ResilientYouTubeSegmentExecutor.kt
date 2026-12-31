@@ -144,7 +144,7 @@ class ResilientYouTubeSegmentExecutor(
             var attemptsUsed = 0
 
             val firstAttempt = heartbeatService.executeWithBackoffRetry(
-                modelName = activeTier.modelId ?: "gemini-3.5-flash-lite",
+                modelName = activeTier.modelId ?: com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL,
                 maxRetries = primaryRetries,
                 shouldContinue = { !hitQuotaStop && !hitPolicyStop && canInvokeProvider(sliceStart, sliceEnd, activeTier.preferLite) },
                 onRetryScheduled = { attempt, maxRetries, delayMs, retryErr ->
@@ -264,7 +264,7 @@ class ResilientYouTubeSegmentExecutor(
                             return
                         }
                         val liteRetry = heartbeatService.executeWithBackoffRetry(
-                            modelName = activeTier.modelId ?: "gemini-3.5-flash-lite",
+                            modelName = activeTier.modelId ?: com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL,
                             maxRetries = 1,
                             shouldContinue = { !hitQuotaStop && !hitPolicyStop && canInvokeProvider(sliceStart, sliceEnd, true) },
                         ) {
@@ -364,7 +364,7 @@ class ResilientYouTubeSegmentExecutor(
                 }
                 onStatusUpdate("Rescuing ${sliceStart}s–${sliceEnd}s slice with Flash-Lite...")
                 val rescueAttempt = heartbeatService.executeWithBackoffRetry(
-                    modelName = ScoutExecutionTier.LITE_AI.modelId ?: "gemini-3.5-flash-lite",
+                    modelName = ScoutExecutionTier.LITE_AI.modelId ?: com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL,
                     maxRetries = 1,
                     shouldContinue = { !hitQuotaStop && !hitPolicyStop && canInvokeProvider(sliceStart, sliceEnd, true) },
                 ) {
