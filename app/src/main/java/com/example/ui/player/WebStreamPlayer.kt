@@ -78,6 +78,7 @@ class WebStreamSessionHolder {
     internal var audioSliceCallback: (Long, String, String) -> Unit = { _, _, _ -> }
     internal var metadataCallback: (String, String, String) -> Unit = { _, _, _ -> }
     internal var navStateCallback: (WebNavigationState) -> Unit = {}
+    internal var diagnosticCallback: (String) -> Unit = {}
 
     fun activeAllowedHostsSnapshot(nowMs: Long = SystemClock.elapsedRealtime()): Set<String> =
         synchronized(allowedHostsLock) {
@@ -143,6 +144,7 @@ fun WebStreamPlayer(
     onPageMetadata: (title: String, author: String, description: String) -> Unit = { _, _, _ -> },
     navCommand: WebNavCommand? = null,
     onNavigationStateChange: (WebNavigationState) -> Unit = {},
+    onPlaybackDiagnostic: (String) -> Unit = {},
     sessionHolder: WebStreamSessionHolder? = null,
     autoDisposeOnLeave: Boolean = sessionHolder == null,
     modifier: Modifier = Modifier,
@@ -159,6 +161,7 @@ fun WebStreamPlayer(
     holder.audioSliceCallback = onCapturedAudioSlice
     holder.metadataCallback = onPageMetadata
     holder.navStateCallback = onNavigationStateChange
+    holder.diagnosticCallback = onPlaybackDiagnostic
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -433,6 +436,7 @@ private fun createGuardedWebView(
 
             @JavascriptInterface
             fun onPlaybackDiagnostic(code: String, documentGeneration: Long) {
+                val isScoutAudioTelemetry = code.startsWith("scout_audio_")
                 val message = when (code) {
                     "" -> ""
                     "play_blocked" -> "The page blocked Play. Open the page controls and tap its Play button."
@@ -442,11 +446,16 @@ private fun createGuardedWebView(
                     "embedded_player" -> "The embedded player is not accessible to app controls. Use the page's Play button."
                     "video_missing" -> "No controllable video was found. Open the page controls and tap Play."
                     "seek_failed" -> "The page could not seek to that position. Wait for the video to load, then try again."
-                    else -> return
+                    else -> if (isScoutAudioTelemetry) null else return
                 }
                 mainHandler.post {
                     if (!isCurrentDocument(documentGeneration)) return@post
-                    updateNavState { it.copy(playbackDiagnostic = message) }
+                    if (code.isNotBlank()) {
+                        holder.diagnosticCallback(code)
+                    }
+                    if (message != null) {
+                        updateNavState { it.copy(playbackDiagnostic = message) }
+                    }
                 }
             }
 
@@ -1364,19 +1373,96 @@ private fun buildWebStreamHookScript(
     }
   }
 
-  function tryStartAudioCapture(video) {
-    if (!isScout || window.__dlAudioCapStarted || !video || !window.MediaRecorder) return;
-    var captureFn = video.captureStream || video.mozCaptureStream;
-    if (!captureFn) return;
+  function reportScoutAudioDiag(code) {
+    if (!code || window.__dlLastScoutAudioDiag === code) return;
+    window.__dlLastScoutAudioDiag = code;
     try {
-      var stream = captureFn.call(video);
-      var audioTracks = stream.getAudioTracks ? stream.getAudioTracks() : [];
-      if (!audioTracks || audioTracks.length === 0) return;
-      var audioOnly = new MediaStream(audioTracks);
-      var mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : (MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '');
-      if (!mime) return;
+      if (window.DialogueLensWeb && window.DialogueLensWeb.onPlaybackDiagnostic) {
+        window.DialogueLensWeb.onPlaybackDiagnostic(code, window.__dlDocumentGeneration || 0);
+      }
+    } catch (e) {}
+  }
+
+  function tryStartAudioCapture(video) {
+    if (!isScout || window.__dlAudioCapStarted || !video) return;
+    if (!window.MediaRecorder) {
+      reportScoutAudioDiag('scout_audio_no_mediarecorder');
+      return;
+    }
+    var mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus'
+      : (MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '');
+    if (!mime) {
+      reportScoutAudioDiag('scout_audio_unsupported_mime');
+      return;
+    }
+    try {
+      var audioOnly = null;
+      var usedWebAudioTap = false;
+      var AudioCtx = window.AudioContext || window.webkitAudioContext;
+      // Prefer a silent Web Audio API tap: disconnecting from ctx.destination keeps phone speakers
+      // 100% silent while allowing video.muted=false & volume=1 so real audio reaches MediaRecorder.
+      if (AudioCtx && !video.__dlWebAudioFailed) {
+        try {
+          var ctx = video.__dlScoutAudioCtx || new AudioCtx();
+          var srcNode = video.__dlScoutSourceNode || ctx.createMediaElementSource(video);
+          var destNode = video.__dlScoutDestNode || ctx.createMediaStreamDestination();
+          var analyser = video.__dlScoutAnalyser || ctx.createAnalyser();
+          analyser.fftSize = 256;
+          if (!video.__dlScoutSourceNode) {
+            srcNode.connect(analyser);
+            analyser.connect(destNode);
+            // Intentionally NOT connected to ctx.destination so Scout never plays on speakers.
+          }
+          video.__dlScoutAudioCtx = ctx;
+          video.__dlScoutSourceNode = srcNode;
+          video.__dlScoutDestNode = destNode;
+          video.__dlScoutAnalyser = analyser;
+          if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+            try { ctx.resume(); } catch (e) {}
+          }
+          var webAudioTracks = destNode.stream && destNode.stream.getAudioTracks ? destNode.stream.getAudioTracks() : [];
+          if (webAudioTracks && webAudioTracks.length > 0) {
+            audioOnly = new MediaStream(webAudioTracks);
+            usedWebAudioTap = true;
+            window.__dlScoutWebAudioActive = true;
+            applyDesiredAudioState(video);
+            reportScoutAudioDiag('scout_audio_webaudio_started');
+            setTimeout(function() {
+              try {
+                if (!video.__dlScoutAnalyser) return;
+                var buf = new Uint8Array(video.__dlScoutAnalyser.fftSize);
+                video.__dlScoutAnalyser.getByteTimeDomainData(buf);
+                var maxDev = 0;
+                for (var k = 0; k < buf.length; k++) {
+                  var d = Math.abs(buf[k] - 128);
+                  if (d > maxDev) maxDev = d;
+                }
+                reportScoutAudioDiag(maxDev > 1 ? 'scout_audio_webaudio_signal_ok' : 'scout_audio_webaudio_silent_cors');
+              } catch (e) {}
+            }, 1800);
+          }
+        } catch (waErr) {
+          video.__dlWebAudioFailed = true;
+          window.__dlScoutWebAudioActive = false;
+        }
+      }
+
+      if (!audioOnly) {
+        var captureFn = video.captureStream || video.mozCaptureStream;
+        if (!captureFn) {
+          reportScoutAudioDiag('scout_audio_no_capture_stream');
+          return;
+        }
+        var stream = captureFn.call(video);
+        var audioTracks = stream.getAudioTracks ? stream.getAudioTracks() : [];
+        if (!audioTracks || audioTracks.length === 0) {
+          reportScoutAudioDiag('scout_audio_no_tracks');
+          return;
+        }
+        audioOnly = new MediaStream(audioTracks);
+        reportScoutAudioDiag(video.muted || video.volume === 0 ? 'scout_audio_capture_stream_muted' : 'scout_audio_capture_stream_ok');
+      }
 
       var sliceStartMs = Math.max(0, Math.round((video.currentTime || 0) * 1000));
       var seekDirty = false;
@@ -1393,7 +1479,10 @@ private fun buildWebStreamHookScript(
       video.addEventListener('ended', resetCapture, { once: true });
 
       var rec = new MediaRecorder(audioOnly, { mimeType: mime });
-      rec.onerror = resetCapture;
+      rec.onerror = function() {
+        reportScoutAudioDiag('scout_audio_recorder_error');
+        resetCapture();
+      };
       rec.onstop = resetCapture;
       rec.ondataavailable = function(ev) {
         if (seekDirty) {
@@ -1423,6 +1512,8 @@ private fun buildWebStreamHookScript(
       window.__dlAudioCapStarted = true;
     } catch (securityErr) {
       window.__dlAudioCapStarted = false;
+      window.__dlScoutWebAudioActive = false;
+      reportScoutAudioDiag('scout_audio_cors_blocked');
     }
   }
 
@@ -1467,8 +1558,11 @@ private fun buildWebStreamHookScript(
 
   function applyDesiredAudioState(v) {
     if (!v) return;
-    var muted = isScout || !!window.__dlDesiredMuted;
-    var volume = isScout ? 0 : 1;
+    // When Scout has routed the element through a speaker-disconnected WebAudio tap,
+    // keep v.muted=false & v.volume=1 so audio flows into MediaRecorder while speakers stay silent.
+    var scoutSilentTap = isScout && !!window.__dlScoutWebAudioActive;
+    var muted = scoutSilentTap ? false : (isScout || !!window.__dlDesiredMuted);
+    var volume = scoutSilentTap ? 1 : (isScout ? 0 : 1);
     try {
       // The Viewer uses the phone's media volume. A site's saved zero gain must not defeat Unmute.
       // defaultMuted reflects the HTML muted attribute, which can otherwise restore a stale default.

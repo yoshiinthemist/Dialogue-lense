@@ -175,6 +175,7 @@ data class DialogueLensUiState(
     val geminiConnectionStatus: String = "",
     val isTestingGeminiConnection: Boolean = false,
     val backgroundPrep: BackgroundPrepState = BackgroundPrepState(),
+    val activeDiagnosticReport: com.example.domain.diagnostics.SessionDiagnosticReport? = null,
 )
 
 data class BackgroundPrepState(

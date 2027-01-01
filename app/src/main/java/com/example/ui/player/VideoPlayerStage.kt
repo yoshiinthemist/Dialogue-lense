@@ -202,6 +202,7 @@ fun VideoPlayerStage(
     onScoutWebStreamDirectMediaUrl: (String) -> Unit = {},
     onWebStreamSniffedMediaStream: (SniffedWebMediaStream) -> Unit = {},
     onScoutWebStreamAudioSlice: (Long, String, String) -> Unit = { _, _, _ -> },
+    onWebStreamPlaybackDiagnostic: (isScout: Boolean, code: String) -> Unit = { _, _ -> },
     onTapBalloon: (String) -> Unit,
     onTapFaceTrack: (String) -> Unit,
     onDragBalloonAnchor: (String, NormalizedPoint) -> Unit,
@@ -469,6 +470,7 @@ fun VideoPlayerStage(
                         onPageMetadata = onWebStreamPageMetadata,
                         navCommand = viewerWebNavCommand,
                         onNavigationStateChange = onViewerWebNavChanged,
+                        onPlaybackDiagnostic = { code -> onWebStreamPlaybackDiagnostic(false, code) },
                         sessionHolder = viewerWebStreamSessionHolder,
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -1231,6 +1233,7 @@ fun VideoPlayerStage(
                                 onCapturedAudioSlice = onScoutWebStreamAudioSlice,
                                 navCommand = scoutWebNavCommand,
                                 onNavigationStateChange = onScoutWebNavChanged,
+                                onPlaybackDiagnostic = { code -> onWebStreamPlaybackDiagnostic(true, code) },
                                 sessionHolder = scoutSessionHolder,
                                 autoDisposeOnLeave = false,
                                 modifier = Modifier.fillMaxSize(),

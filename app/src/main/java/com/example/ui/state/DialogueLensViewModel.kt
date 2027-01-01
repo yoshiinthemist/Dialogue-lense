@@ -265,6 +265,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     private var pendingPlaybackCaptureConsentTarget: PlaybackCaptureTarget? = null
     private var lastViewerCaptureClock: PlaybackClockObservation? = null
     internal val liveCapturedCaptionQueue = LiveCapturedCaptionQueue()
+    internal val flightRecorder = com.example.domain.diagnostics.SessionFlightRecorder()
     private var lastLiveQueueTickWallMs: Long = 0L
 
     internal fun configureRollingBoundaryPolicyForTest(policy: RollingBoundaryPolicy) {
@@ -1093,6 +1094,16 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 val currentCaptureId = currentPlaybackCaptureTarget()?.mediaId
                 readinessController.setLiveCaptureMode(
                     captureState.isCaptureActive && captureState.activeVideoId == currentCaptureId,
+                )
+                flightRecorder.recordCaptureTelemetry(
+                    status = captureState.status,
+                    statusMessage = captureState.statusMessage,
+                    rms = captureState.liveRmsLevel,
+                    peak = captureState.livePeakLevel,
+                    verifiedSlices = captureState.verifiedSliceCount,
+                    silentDrops = captureState.discardedSilentCount,
+                    discontinuities = captureState.discardedDiscontinuityCount,
+                    mediaTimeMs = _uiState.value.currentTimeMs,
                 )
                 _uiState.update { cur ->
                     val isYt = cur.project.videoSource.kind == VideoSourceKind.YOUTUBE_COMPLIANT
@@ -2178,6 +2189,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 )
             }
         }
+        flightRecorder.recordPlacedBalloonsObserved(balloons.size, timeMs)
         return balloons to ctx.chapterMemory.activeChapter
     }
 
@@ -2723,6 +2735,11 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             return
         }
         val nextPlaying = !state.isPlaying
+        flightRecorder.recordUserTap(
+            action = if (nextPlaying) "play_tapped" else "pause_tapped",
+            detail = "source=${state.project.videoSource.kind.name}",
+            mediaTimeMs = state.currentTimeMs,
+        )
         if (nextPlaying) {
             lastExplicitUserPauseAtMs = 0L
             PlaybackAudioCaptureCoordinator.setExplicitUserPause(false)
@@ -2819,6 +2836,107 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     /**
+     * Hard-stops everything in the active session (playback, Scout, live MediaProjection audio
+     * capture, background AI jobs, and live caption queue) and immediately produces a complete
+     * diagnostic report for the user to inspect, copy, or share.
+     */
+    fun stopSessionAndGenerateDiagnosticReport() {
+        val preStopState = _uiState.value
+        flightRecorder.recordUserTap(
+            action = "stop_and_diagnose_tapped",
+            detail = "wasPlaying=${preStopState.isPlaying} captureActive=${preStopState.playbackCaptureState.isCaptureActive}",
+            mediaTimeMs = preStopState.currentTimeMs,
+        )
+
+        // 1. Cut all background jobs and prep tasks cleanly.
+        introJob?.cancel()
+        analysisJob?.cancel()
+        lookaheadJob?.cancel()
+        aiTranslationJob?.cancel()
+        speakerAnalysisJob?.cancel()
+        castDiscoveryJob?.cancel()
+        youtubeTranscriptJob?.cancel()
+        changeoverPreListenJob?.cancel()
+        backgroundPrepTrackerJob?.cancel()
+        runCatching { com.example.domain.background.BackgroundPrepService.stop(appContext) }
+
+        // 2. Capture the pre-stop snapshot before clearing capture state so report shows exact RMS/status.
+        val existingSnapshot = formatPartialPlaybackDiagnosticsReport(
+            state = preStopState,
+            liveStabilitySnapshot = layoutEngine.stabilityDiagnostics.snapshot(),
+            appCheckSummary = AppCheckDiagnostics.summaryLine(),
+        )
+        val report = flightRecorder.buildStopReport(
+            state = preStopState,
+            existingSnapshotText = existingSnapshot,
+        )
+
+        // 3. Stop MediaProjection audio capture & clear live caption projection queue.
+        pendingPlaybackCaptureConsentTarget = null
+        liveCapturedCaptionQueue.clear()
+        readinessController.setLiveCaptureMode(false)
+        PlaybackAudioCaptureCoordinator.setExplicitUserPause(true)
+        if (PlaybackAudioCaptureCoordinator.state.value.isCaptureActive) {
+            PlaybackAudioCaptureCoordinator.requestStop(appContext)
+        }
+
+        // 4. Pause/stop playback & Scout instances and exit fullscreen so report sheet is visible.
+        lastStreamPlayDispatchedAtMs = 0L
+        lastExplicitUserPauseAtMs = System.currentTimeMillis()
+        val kind = preStopState.project.videoSource.kind
+        val pausedSnap = readinessController.onUserPauseRequested(preStopState.currentTimeMs)
+        sentinelCoordinator.onViewerPauseChanged(
+            paused = true,
+            acknowledgedPositionMs = preStopState.currentTimeMs,
+            durationMs = preStopState.project.videoSource.durationMs,
+        )
+        if (kind == VideoSourceKind.LOCAL_MP4) {
+            exoPlayer.pause()
+        }
+        val stopViewerSeq = if (kind == VideoSourceKind.YOUTUBE_COMPLIANT || kind == VideoSourceKind.WEB_STREAM) {
+            ++nextStreamCommandSeq
+        } else {
+            null
+        }
+        val stopScoutSeq = if (kind == VideoSourceKind.YOUTUBE_COMPLIANT || kind == VideoSourceKind.WEB_STREAM) {
+            ++nextScoutCommandSeq
+        } else {
+            null
+        }
+        _uiState.update { state ->
+            state.copy(
+                isPlaying = false,
+                isFullscreenTheater = false,
+                isCinemaIntroActive = false,
+                introRemainingMs = 0L,
+                isScoutCatchUpBuffering = false,
+                isTranslatingAi = false,
+                showAudioCaptureConsentSheet = false,
+                showScoutBrowserModal = false,
+                streamPlayRequest = stopViewerSeq?.let { it to false } ?: state.streamPlayRequest,
+                scoutPlayRequest = stopScoutSeq?.let { it to false } ?: state.scoutPlayRequest,
+                readinessSnapshot = pausedSnap,
+                sentinelSnapshot = sentinelCoordinator.inspectorSnapshot(),
+                backgroundPrep = state.backgroundPrep.copy(isPreparing = false, isMinimizedToBackground = false),
+                activeDiagnosticReport = report,
+                statusBanner = "Session stopped — diagnostic report ready to copy or share.",
+            )
+        }
+    }
+
+    fun dismissDiagnosticReportSheet() {
+        _uiState.update { it.copy(activeDiagnosticReport = null) }
+    }
+
+    fun onWebStreamPlaybackDiagnostic(isScout: Boolean, code: String) {
+        flightRecorder.recordWebPlaybackDiagnostic(
+            isScout = isScout,
+            code = code,
+            mediaTimeMs = _uiState.value.currentTimeMs,
+        )
+    }
+
+    /**
      * Scrubber drag preview start: freezes the rolling 3-minute boundary at the last acknowledged
      * playback position so preview dragging NEVER moves the boundary or dispatches analysis.
      */
@@ -2838,6 +2956,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun seekTo(timeMs: Long) {
+        flightRecorder.recordUserTap("seek_to", "target=${timeMs}ms", mediaTimeMs = _uiState.value.currentTimeMs)
         liveCapturedCaptionQueue.clear()
         val cur = _uiState.value
         val duration = cur.project.videoSource.durationMs.coerceAtLeast(1000L)
@@ -3176,6 +3295,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun openAudioCaptureConsentSheet() {
+        flightRecorder.recordUserTap("capture_consent_opened", "speed=${_uiState.value.playbackSpeed}x", _uiState.value.currentTimeMs)
         if (!PlaybackCaptureTarget.supportsSpeed(_uiState.value.playbackSpeed)) {
             _uiState.update { it.copy(statusBanner = "Set playback speed to 1× before starting audio capture") }
             return
@@ -3185,17 +3305,25 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun dismissAudioCaptureConsentSheet() {
+        flightRecorder.recordUserTap("capture_consent_dismissed", "", _uiState.value.currentTimeMs)
         pendingPlaybackCaptureConsentTarget = null
         _uiState.update { it.copy(showAudioCaptureConsentSheet = false) }
     }
 
     fun confirmAudioCaptureConsent(): Boolean {
+        flightRecorder.recordUserTap("capture_consent_confirmed", "", _uiState.value.currentTimeMs)
         _uiState.update { it.copy(showAudioCaptureConsentSheet = false) }
         return pendingPlaybackCaptureConsentTarget != null &&
             pendingPlaybackCaptureConsentTarget == currentPlaybackCaptureTarget()
     }
 
     fun onAudioCapturePermissionDenied(reason: String) {
+        flightRecorder.recordEvent(
+            com.example.domain.diagnostics.FlightCategory.AUDIO_CAPTURE,
+            "capture_permission_denied",
+            reason,
+            _uiState.value.currentTimeMs,
+        )
         pendingPlaybackCaptureConsentTarget = null
         _uiState.update {
             it.copy(
@@ -3207,6 +3335,12 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun onMediaProjectionConsentResult(resultCode: Int, resultData: android.content.Intent?) {
+        flightRecorder.recordEvent(
+            com.example.domain.diagnostics.FlightCategory.AUDIO_CAPTURE,
+            "mediaprojection_result",
+            "resultCode=$resultCode hasData=${resultData != null}",
+            _uiState.value.currentTimeMs,
+        )
         _uiState.update { it.copy(showAudioCaptureConsentSheet = false) }
         val target = currentPlaybackCaptureTarget()
         val consentTarget = pendingPlaybackCaptureConsentTarget
@@ -3257,6 +3391,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun stopAudioPlaybackCapture() {
+        flightRecorder.recordUserTap("capture_stop_tapped", "", _uiState.value.currentTimeMs)
         pendingPlaybackCaptureConsentTarget = null
         liveCapturedCaptionQueue.clear()
         readinessController.setLiveCaptureMode(false)
@@ -3269,10 +3404,12 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             _uiState.update { it.copy(statusBanner = "Stop Capture before changing the audio source filter") }
             return
         }
+        flightRecorder.recordUserTap("capture_uid_mode_changed", mode.name, _uiState.value.currentTimeMs)
         PlaybackAudioCaptureCoordinator.setUidFilterMode(mode)
     }
 
     fun setAudioCaptureSliceDurationSec(seconds: Int) {
+        flightRecorder.recordUserTap("capture_slice_sec_changed", "${seconds}s", _uiState.value.currentTimeMs)
         PlaybackAudioCaptureCoordinator.setSliceDurationSec(seconds)
     }
 
@@ -3283,11 +3420,17 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     fun buildAudioCaptureProofJson(): String = PlaybackAudioCaptureCoordinator.buildProofReportJson()
 
-    fun buildShareableDiagnosticsReport(): String = formatPartialPlaybackDiagnosticsReport(
-        state = _uiState.value,
-        liveStabilitySnapshot = layoutEngine.stabilityDiagnostics.snapshot(),
-        appCheckSummary = AppCheckDiagnostics.summaryLine(),
-    )
+    fun buildShareableDiagnosticsReport(): String {
+        val base = formatPartialPlaybackDiagnosticsReport(
+            state = _uiState.value,
+            liveStabilitySnapshot = layoutEngine.stabilityDiagnostics.snapshot(),
+            appCheckSummary = AppCheckDiagnostics.summaryLine(),
+        )
+        return flightRecorder.buildStopReport(
+            state = _uiState.value,
+            existingSnapshotText = base,
+        ).fullReportText
+    }
 
     fun notifyDiagnosticsCopied() {
         _uiState.update { it.copy(statusBanner = "Diagnostics copied — paste anywhere.") }
@@ -3522,6 +3665,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         coverageLedger.recordWindowRequested()
         coverageLedger.markInProgress(sliceStartMs, sliceEndMs)
         PlaybackAudioCaptureCoordinator.setTranscribingSlice(true)
+        flightRecorder.recordAiAttemptStart(sliceStartMs, sliceEndMs, slice.wavBytes.size)
         val preferLite = state.quotaSaverMode == QuotaSaverMode.QUOTA_SAVER || downgradedToLiteForStream
         val aiStartNano = System.nanoTime()
 
@@ -3553,6 +3697,15 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 quotaCircuitBreakerTripped = true
             }
             val errMsg = err?.localizedMessage?.take(140) ?: "Audio transcription failed"
+            flightRecorder.recordAiAttemptOutcome(
+                sliceStartMs = sliceStartMs,
+                provider = providerLabel,
+                model = modelLabel,
+                latencyMs = aiElapsedMs,
+                cueCount = 0,
+                verifiedSilence = false,
+                errorMessage = errMsg,
+            )
             PlaybackAudioCaptureCoordinator.updateArtifactInferenceResult(
                 artifactId = artifact.artifactId,
                 aiInferenceMs = aiElapsedMs,
@@ -3581,6 +3734,14 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         coverageLedger.recordWindowCompleted()
 
         if (detailed.outcome == TranscriptionOutcome.VERIFIED_SILENCE || detailed.cues.isEmpty()) {
+            flightRecorder.recordAiAttemptOutcome(
+                sliceStartMs = sliceStartMs,
+                provider = providerLabel,
+                model = detailed.modelUsed.ifBlank { modelLabel },
+                latencyMs = aiElapsedMs,
+                cueCount = 0,
+                verifiedSilence = detailed.outcome == TranscriptionOutcome.VERIFIED_SILENCE,
+            )
             val note = if (detailed.outcome == TranscriptionOutcome.VERIFIED_SILENCE) {
                 "Verified non-speech / instrumental segment"
             } else {
@@ -3624,6 +3785,14 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             return
         }
 
+        flightRecorder.recordAiAttemptOutcome(
+            sliceStartMs = sliceStartMs,
+            provider = providerLabel,
+            model = detailed.modelUsed.ifBlank { modelLabel },
+            latencyMs = aiElapsedMs,
+            cueCount = detailed.cues.size,
+            verifiedSilence = false,
+        )
         val latestProj = _uiState.value.project
         var rawEvents = detailed.cues.map { c ->
             DialogueEvent(
@@ -3751,6 +3920,11 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         // screen while keeping exact media timestamps on the timeline for replay/scrubbing.
         if (eventsToPublish.isNotEmpty()) {
             liveCapturedCaptionQueue.enqueue(eventsToPublish)
+            flightRecorder.recordLiveBalloonsEnqueued(
+                cueCount = eventsToPublish.size,
+                firstPreview = eventsToPublish.first().translatedText.ifBlank { eventsToPublish.first().sourceText },
+                mediaTimeMs = _uiState.value.currentTimeMs,
+            )
         }
         publishReleasedEventsToProject(
             startMs = sliceStartMs,
@@ -3844,6 +4018,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     fun onWebStreamPlaybackState(positionMs: Long, durationMs: Long, isPlaying: Boolean) {
         if (_uiState.value.project.videoSource.kind != VideoSourceKind.WEB_STREAM) return
+        flightRecorder.recordViewerPlaybackSample(positionMs, durationMs, isPlaying, "web")
         if (isPlaying) {
             lastStreamPlayDispatchedAtMs = 0L
         }
@@ -4084,6 +4259,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun onScoutWebStreamPlaybackState(positionMs: Long, durationMs: Long, isPlaying: Boolean) {
+        flightRecorder.recordScoutProgress(positionMs, isPlaying)
         handleScoutWebPlaybackUpdate(VideoSourceKind.WEB_STREAM, positionMs, durationMs, isPlaying)
     }
 
@@ -4175,6 +4351,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         val proj = state.project
         if (!state.dualInstanceEnabled || proj.videoSource.kind != VideoSourceKind.WEB_STREAM) return
         if (clean.isEmpty() || !WebNavigationGuard.isLikelyPlayableMediaUrl(clean)) return
+        flightRecorder.recordSniffedMediaStream(clean, if (stream.isHlsPlaylist) "hls" else "media", state.currentTimeMs)
 
         val prevUrl = discoveredWebMediaUrl
         val prevIsHls = prevUrl?.let { WebNavigationGuard.isHlsPlaylistUrl(it) } == true
@@ -4215,6 +4392,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun onScoutWebStreamAudioSlice(startMs: Long, base64Audio: String, mimeType: String) {
+        flightRecorder.recordScoutAudioSlice(startMs, (base64Audio.length * 3) / 4, mimeType)
         val state = _uiState.value
         val proj = state.project
         if (!state.dualInstanceEnabled || proj.videoSource.kind != VideoSourceKind.WEB_STREAM) return
@@ -4476,13 +4654,23 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun onViewerWebNavChanged(nav: WebNavigationState) {
-        val previousUrl = _uiState.value.viewerWebNav.currentUrl
+        val previous = _uiState.value.viewerWebNav
+        val previousUrl = previous.currentUrl
         if (_uiState.value.project.videoSource.kind == VideoSourceKind.WEB_STREAM &&
             previousUrl.isNotBlank() && nav.currentUrl.isNotBlank() &&
             canonicalNavPageKey(previousUrl) != canonicalNavPageKey(nav.currentUrl)
         ) {
             playbackCaptureNavigationGeneration += 1L
             invalidatePlaybackCaptureForSourceChange()
+        }
+        if (nav.currentUrl != previous.currentUrl || nav.hasActiveVideo != previous.hasActiveVideo) {
+            flightRecorder.recordWebViewNav(
+                host = nav.currentHost,
+                url = nav.currentUrl,
+                hasActiveVideo = nav.hasActiveVideo,
+                blockedRedirects = nav.blockedRedirectCount,
+                mediaTimeMs = _uiState.value.currentTimeMs,
+            )
         }
         _uiState.update { cur -> cur.copy(viewerWebNav = nav) }
         maybeAutoSyncScoutFromViewer()
@@ -5141,6 +5329,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     fun toggleMute() {
         val nextMuted = !_uiState.value.isMuted
+        flightRecorder.recordUserTap("mute_toggled", "muted=$nextMuted", _uiState.value.currentTimeMs)
         exoPlayer.volume = if (nextMuted) 0f else 1f
         _uiState.update { it.copy(isMuted = nextMuted) }
         refreshPlaybackCaptureClock()
@@ -5148,6 +5337,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     fun setDisplayMode(mode: CaptionDisplayMode) {
         val normalized = mode.normalizedPrimaryMode()
+        flightRecorder.recordUserTap("display_mode_changed", normalized.name, _uiState.value.currentTimeMs)
         val previous = _uiState.value.displayMode
         if ((previous == CaptionDisplayMode.FIXED_ZONES) != (normalized == CaptionDisplayMode.FIXED_ZONES)) {
             layoutEngine.clearSmoothing()
@@ -5247,7 +5437,9 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun toggleFullscreenTheater() {
-        _uiState.update { it.copy(isFullscreenTheater = !it.isFullscreenTheater) }
+        val next = !_uiState.value.isFullscreenTheater
+        flightRecorder.recordUserTap("fullscreen_toggled", "fullscreen=$next", _uiState.value.currentTimeMs)
+        _uiState.update { it.copy(isFullscreenTheater = next) }
     }
 
     fun exitFullscreenTheater() {
@@ -5255,7 +5447,9 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun toggleEditMode() {
-        _uiState.update { it.copy(isEditMode = !it.isEditMode, selectedEventId = null) }
+        val next = !_uiState.value.isEditMode
+        flightRecorder.recordUserTap("edit_mode_toggled", "edit=$next", _uiState.value.currentTimeMs)
+        _uiState.update { it.copy(isEditMode = next, selectedEventId = null) }
     }
 
     fun selectEventForEditing(eventId: String?) {
@@ -8012,6 +8206,12 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     fun loadProject(project: DialogueLensProject) {
         val sessionToken = nextSessionToken()
+        flightRecorder.startNewSession(
+            sourceKind = project.videoSource.kind,
+            title = project.title,
+            uriString = project.videoSource.uriString,
+        )
+        _uiState.update { if (it.activeDiagnosticReport != null) it.copy(activeDiagnosticReport = null) else it }
         analysisJob?.cancel()
         introJob?.cancel()
         lookaheadJob?.cancel()

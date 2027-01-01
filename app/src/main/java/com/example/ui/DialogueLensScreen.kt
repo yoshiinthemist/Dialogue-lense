@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -625,6 +626,7 @@ fun DialogueLensScreen(
             onScoutSniffedMediaStream = viewModel::onWebStreamSniffedMediaStream,
             onScoutAudioSlice = viewModel::onScoutWebStreamAudioSlice,
             onScoutNavChanged = viewModel::onScoutWebNavChanged,
+            onScoutPlaybackDiagnostic = { code -> viewModel.onWebStreamPlaybackDiagnostic(true, code) },
             onScoutBack = viewModel::scoutWebGoBack,
             onScoutForward = viewModel::scoutWebGoForward,
             onScoutRefresh = viewModel::scoutWebRefresh,
@@ -737,6 +739,7 @@ fun DialogueLensScreen(
                 onScoutWebStreamDirectMediaUrl = viewModel::onScoutWebStreamDirectMediaUrl,
                 onWebStreamSniffedMediaStream = viewModel::onWebStreamSniffedMediaStream,
                 onScoutWebStreamAudioSlice = viewModel::onScoutWebStreamAudioSlice,
+                onWebStreamPlaybackDiagnostic = viewModel::onWebStreamPlaybackDiagnostic,
                 onTapBalloon = { eventId -> viewModel.openQuickSpeakerPicker(eventId) },
                 onTapFaceTrack = viewModel::assignActiveDialogueToFaceTrack,
                 onDragBalloonAnchor = viewModel::overrideBalloonAnchor,
@@ -852,6 +855,20 @@ fun DialogueLensScreen(
                             imageVector = if (state.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                             contentDescription = if (state.isPlaying) "Pause" else "Play",
                             tint = Color.White,
+                        )
+                    }
+                    IconButton(
+                        onClick = viewModel::stopSessionAndGenerateDiagnosticReport,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF3A1E24).copy(alpha = 0.88f))
+                            .testTag("theater_stop_and_diagnose_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Stop,
+                            contentDescription = "Stop session and create diagnostic report",
+                            tint = Color(0xFFFB7185),
                         )
                     }
                     IconButton(
@@ -1305,6 +1322,7 @@ fun DialogueLensScreen(
                                             onScoutWebStreamDirectMediaUrl = viewModel::onScoutWebStreamDirectMediaUrl,
                                             onWebStreamSniffedMediaStream = viewModel::onWebStreamSniffedMediaStream,
                                             onScoutWebStreamAudioSlice = viewModel::onScoutWebStreamAudioSlice,
+                                            onWebStreamPlaybackDiagnostic = viewModel::onWebStreamPlaybackDiagnostic,
                                             onTapBalloon = { eventId -> viewModel.openQuickSpeakerPicker(eventId) },
                                             onTapFaceTrack = viewModel::assignActiveDialogueToFaceTrack,
                                             onDragBalloonAnchor = viewModel::overrideBalloonAnchor,
@@ -1358,6 +1376,7 @@ fun DialogueLensScreen(
                                             analysisStatus = state.analysisStatus,
                                             activeChapterTitle = state.activeChapter?.title,
                                             onTogglePlayPause = viewModel::togglePlayPause,
+                                            onStopAndDiagnose = viewModel::stopSessionAndGenerateDiagnosticReport,
                                             onSeekTo = viewModel::seekTo,
                                             onScrubberPreviewStart = viewModel::onScrubberPreviewStart,
                                             onScrubberPreviewEnd = viewModel::onScrubberPreviewEnd,
@@ -1547,6 +1566,7 @@ fun DialogueLensScreen(
                                         onScoutWebStreamDirectMediaUrl = viewModel::onScoutWebStreamDirectMediaUrl,
                                         onWebStreamSniffedMediaStream = viewModel::onWebStreamSniffedMediaStream,
                                         onScoutWebStreamAudioSlice = viewModel::onScoutWebStreamAudioSlice,
+                                        onWebStreamPlaybackDiagnostic = viewModel::onWebStreamPlaybackDiagnostic,
                                         onTapBalloon = { eventId -> viewModel.openQuickSpeakerPicker(eventId) },
                                         onTapFaceTrack = viewModel::assignActiveDialogueToFaceTrack,
                                         onDragBalloonAnchor = viewModel::overrideBalloonAnchor,
@@ -1600,6 +1620,7 @@ fun DialogueLensScreen(
                                         analysisStatus = state.analysisStatus,
                                         activeChapterTitle = state.activeChapter?.title,
                                         onTogglePlayPause = viewModel::togglePlayPause,
+                                        onStopAndDiagnose = viewModel::stopSessionAndGenerateDiagnosticReport,
                                         onSeekTo = viewModel::seekTo,
                                         onScrubberPreviewStart = viewModel::onScrubberPreviewStart,
                                         onScrubberPreviewEnd = viewModel::onScrubberPreviewEnd,
@@ -1889,6 +1910,28 @@ fun DialogueLensScreen(
                     beginAudioCaptureConsentFlow()
                 }
             },
+        )
+    }
+
+    state.activeDiagnosticReport?.let { report ->
+        SessionDiagnosticReportSheet(
+            report = report,
+            onCopyReport = {
+                val cm = context.getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("DialogueLens Session Diagnostics", report.fullReportText))
+                viewModel.notifyDiagnosticsCopied()
+            },
+            onShareReport = {
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "DialogueLens Stop & Diagnose Report")
+                    putExtra(Intent.EXTRA_TEXT, report.fullReportText)
+                }
+                runCatching {
+                    context.startActivity(Intent.createChooser(sendIntent, "Share Diagnostic Report"))
+                }
+            },
+            onDismiss = viewModel::dismissDiagnosticReportSheet,
         )
     }
 }
@@ -2810,3 +2853,171 @@ private fun AudioCaptureConsentSheet(
         }
     }
 }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SessionDiagnosticReportSheet(
+    report: com.example.domain.diagnostics.SessionDiagnosticReport,
+    onCopyReport: () -> Unit,
+    onShareReport: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var copiedFeedback by remember(report.generatedAtEpochMs) { mutableStateOf(false) }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = CinemaSurface,
+        modifier = Modifier.testTag("session_diagnostic_report_sheet"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp, vertical = 8.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Session Stopped · Diagnostic Report",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "${report.eventCount} tracked events · ${com.example.data.subtitle.SubtitleParser.formatCompactTime(report.sessionDurationMs)} recorded · keys redacted",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("diagnostic_report_close_button"),
+                ) {
+                    Text("Close")
+                }
+            }
+
+            // Primary 1-tap Copy & Share action row right at the top so user doesn't have to scroll
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = {
+                        onCopyReport()
+                        copiedFeedback = true
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("diagnostic_report_copy_button"),
+                ) {
+                    Text(if (copiedFeedback) "Copied to Clipboard!" else "Copy Full Report")
+                }
+                OutlinedButton(
+                    onClick = onShareReport,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("diagnostic_report_share_button"),
+                ) {
+                    Text("Share")
+                }
+            }
+
+            // Automated Findings Summary
+            Text(
+                text = "What Worked & What Didn't",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                report.findings.forEach { finding ->
+                    val (badge, accent) = when (finding.severity) {
+                        com.example.domain.diagnostics.FindingSeverity.OK -> "OK" to LensMint
+                        com.example.domain.diagnostics.FindingSeverity.WARN -> "WARN" to WarmAmber
+                        com.example.domain.diagnostics.FindingSeverity.FAIL -> "FAIL" to Color(0xFFFB7185)
+                    }
+                    Surface(
+                        color = accent.copy(alpha = 0.10f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.42f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Surface(
+                                color = accent.copy(alpha = 0.22f),
+                                shape = RoundedCornerShape(6.dp),
+                            ) {
+                                Text(
+                                    text = badge,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp,
+                                    ),
+                                    color = accent,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = finding.area,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = finding.summary,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Raw Report Preview
+            Text(
+                text = "Full Diagnostic Log (Copy & Paste into Chat)",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Surface(
+                color = CinemaObsidian,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(220.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(10.dp),
+                ) {
+                    Text(
+                        text = report.fullReportText,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                            fontSize = 10.5.sp,
+                            lineHeight = 14.sp,
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f),
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+    }
+}
+

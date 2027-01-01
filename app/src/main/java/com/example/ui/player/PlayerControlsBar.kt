@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay5
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -99,6 +100,7 @@ fun PlayerControlsBar(
     failedRanges: List<TimeWindowRange> = emptyList(),
     analysisStatus: AnalysisStatus,
     onTogglePlayPause: () -> Unit,
+    onStopAndDiagnose: (() -> Unit)? = null,
     onSeekTo: (Long) -> Unit,
     onScrubberPreviewStart: () -> Unit = {},
     onScrubberPreviewChange: (Long) -> Unit = {},
@@ -530,6 +532,28 @@ fun PlayerControlsBar(
                             tint = CinemaObsidian,
                             modifier = Modifier.size(30.dp),
                         )
+                    }
+                }
+
+                if (onStopAndDiagnose != null) {
+                    Surface(
+                        color = Color(0xFF3A1E24),
+                        shape = CircleShape,
+                        border = BorderStroke(1.2.dp, Color(0xFFFB7185).copy(alpha = 0.65f)),
+                        modifier = Modifier
+                            .size(46.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onStopAndDiagnose)
+                            .testTag("stop_and_diagnose_button"),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Filled.Stop,
+                                contentDescription = "Stop session and create diagnostic report",
+                                tint = Color(0xFFFB7185),
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
                     }
                 }
 

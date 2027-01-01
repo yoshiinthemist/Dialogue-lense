@@ -236,4 +236,28 @@ class WebPlaybackCaptureRobolectricTest {
         vm.onWebStreamPlaybackState(500L, 120_000L, true)
         assertNotEquals(initialId, PlaybackAudioCaptureCoordinator.state.value.activeVideoId)
     }
+
+    @Test
+    fun stopSessionAndGenerateDiagnosticReportCutsEverythingAndProducesActionableReport() = withViewModel { vm ->
+        vm.onWebStreamPlaybackState(7_500L, 120_000L, true)
+        vm.toggleFullscreenTheater()
+        vm.onWebStreamPlaybackDiagnostic(isScout = true, code = "scout_audio_webaudio_started")
+        assertTrue(vm.uiState.value.isPlaying)
+        assertTrue(vm.uiState.value.isFullscreenTheater)
+
+        vm.stopSessionAndGenerateDiagnosticReport()
+
+        val afterStop = vm.uiState.value
+        assertFalse("Stop must halt playback", afterStop.isPlaying)
+        assertFalse("Stop must exit fullscreen so diagnostic report is visible", afterStop.isFullscreenTheater)
+        assertEquals(false, afterStop.streamPlayRequest?.second)
+        assertEquals(false, afterStop.scoutPlayRequest?.second)
+        val report = afterStop.activeDiagnosticReport
+        assertTrue("Stop must produce a diagnostic report", report != null)
+        assertTrue(report!!.fullReportText.contains("stop_and_diagnose_tapped"))
+        assertTrue(report.fullReportText.contains("scout_audio_webaudio_started"))
+
+        vm.dismissDiagnosticReportSheet()
+        assertTrue(vm.uiState.value.activeDiagnosticReport == null)
+    }
 }
