@@ -816,6 +816,31 @@ fun DialogueLensScreen(
                             )
                         }
                     }
+                    if (PlaybackCaptureTarget.supports(state.project.videoSource.kind)) {
+                        val capActive = state.playbackCaptureState.isCaptureActive
+                        IconButton(
+                            onClick = {
+                                if (capActive) {
+                                    viewModel.stopAudioPlaybackCapture()
+                                } else {
+                                    viewModel.openAudioCaptureConsentSheet()
+                                }
+                            },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (capActive) LensMint.copy(alpha = 0.28f) else CinemaObsidian.copy(alpha = 0.72f)
+                                )
+                                .testTag("theater_audio_capture_button"),
+                        ) {
+                            Icon(
+                                imageVector = if (capActive) Icons.Filled.Stop else Icons.Filled.GraphicEq,
+                                contentDescription = if (capActive) "Stop live audio capture" else "Start live audio capture",
+                                tint = if (capActive) LensMint else Color.White,
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = viewModel::togglePlayPause,
                         modifier = Modifier
@@ -1357,9 +1382,11 @@ fun DialogueLensScreen(
                                             PlaybackAudioCaptureBar(
                                                 captureState = state.playbackCaptureState,
                                                 isPlayerMuted = state.isMuted,
+                                                hasAiKey = state.apiKeySnapshot.hasGeminiKey || state.apiKeySnapshot.hasOpenAiKey || state.quotaSaverMode == QuotaSaverMode.ZERO_CLOUD,
                                                 onStartCapture = viewModel::openAudioCaptureConsentSheet,
                                                 onStopCapture = viewModel::stopAudioPlaybackCapture,
                                                 onUnmutePlayer = viewModel::toggleMute,
+                                                onOpenAiKeys = { showPrivacySheet = true },
                                                 onOpenProofDiagnostics = {
                                                     inspectorTabRequest = InspectorTab.DIAGNOSTICS
                                                 },
@@ -1599,9 +1626,11 @@ fun DialogueLensScreen(
                                         PlaybackAudioCaptureBar(
                                             captureState = state.playbackCaptureState,
                                             isPlayerMuted = state.isMuted,
+                                            hasAiKey = state.apiKeySnapshot.hasGeminiKey || state.apiKeySnapshot.hasOpenAiKey || state.quotaSaverMode == QuotaSaverMode.ZERO_CLOUD,
                                             onStartCapture = viewModel::openAudioCaptureConsentSheet,
                                             onStopCapture = viewModel::stopAudioPlaybackCapture,
                                             onUnmutePlayer = viewModel::toggleMute,
+                                            onOpenAiKeys = { showPrivacySheet = true },
                                             onOpenProofDiagnostics = {
                                                 inspectorTabRequest = InspectorTab.DIAGNOSTICS
                                                 viewModel.selectDestination(AppDestination.STUDIO)
@@ -2512,19 +2541,25 @@ private fun StatusBannerStrip(
 private fun PlaybackAudioCaptureBar(
     captureState: PlaybackCaptureState,
     isPlayerMuted: Boolean,
+    hasAiKey: Boolean = true,
     onStartCapture: () -> Unit,
     onStopCapture: () -> Unit,
     onUnmutePlayer: () -> Unit,
+    onOpenAiKeys: () -> Unit = {},
     onOpenProofDiagnostics: () -> Unit,
 ) {
+    val hasErrorNote = !captureState.latestErrorNote.isNullOrBlank()
     val accent = when {
         captureState.isCaptureActive && isPlayerMuted -> WarmAmber
+        !hasAiKey -> WarmAmber
+        captureState.isTranscribingSlice -> LensSky
         captureState.status == PlaybackCaptureStatus.LISTENING -> LensMint
         captureState.status == PlaybackCaptureStatus.SILENT_WARNING ||
             captureState.status == PlaybackCaptureStatus.PAUSED_OR_AD -> WarmAmber
         captureState.status == PlaybackCaptureStatus.PERMISSION_DENIED ||
             captureState.status == PlaybackCaptureStatus.ERROR ||
-            captureState.status == PlaybackCaptureStatus.REVOKED -> LensAmber
+            captureState.status == PlaybackCaptureStatus.REVOKED ||
+            hasErrorNote -> LensAmber
         else -> LensSky
     }
     Surface(
@@ -2554,32 +2589,53 @@ private fun PlaybackAudioCaptureBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(accent)
-                    )
+                    if (captureState.isTranscribingSlice) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.8.dp,
+                            color = accent,
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(accent)
+                        )
+                    }
                     Column {
                         Text(
-                            text = if (captureState.isCaptureActive && isPlayerMuted) {
-                                stringResource(R.string.capture_muted_banner_title)
-                            } else if (captureState.verifiedSliceCount > 0 && !captureState.isCaptureActive) {
-                                "${captureState.verifiedSliceCount} WAV slice(s) · ${captureState.statusMessage}"
-                            } else {
-                                captureState.statusMessage
+                            text = when {
+                                captureState.isCaptureActive && isPlayerMuted ->
+                                    stringResource(R.string.capture_muted_banner_title)
+                                captureState.isTranscribingSlice ->
+                                    "Translating captured audio into manga bubbles…"
+                                captureState.verifiedSliceCount > 0 && !captureState.isCaptureActive ->
+                                    "${captureState.verifiedSliceCount} audio slice(s) · ${captureState.statusMessage}"
+                                else -> captureState.statusMessage
                             },
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = accent,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (captureState.latestArtifact != null) {
+                        val latest = captureState.latestArtifact
+                        val subline = when {
+                            !hasAiKey -> "Add a Gemini or OpenAI API key to translate captured audio"
+                            hasErrorNote -> captureState.latestErrorNote.orEmpty()
+                            latest != null && latest.englishCueLines.isNotEmpty() ->
+                                "Live bubbles · ${latest.englishCueLines.size} line(s) · ${latest.stageMetrics.providerLabel.ifBlank { "AI" }}"
+                            latest != null ->
+                                "Last WAV ${latest.wavByteCount / 1024}KB · sha:${latest.sha256Prefix}"
+                            else -> null
+                        }
+                        if (!subline.isNullOrBlank()) {
                             Text(
-                                text = "Last WAV ${captureState.latestArtifact.wavByteCount / 1024}KB · sha:${captureState.latestArtifact.sha256Prefix}",
+                                text = subline,
                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = if (!hasAiKey || hasErrorNote) WarmAmber else MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -2589,6 +2645,17 @@ private fun PlaybackAudioCaptureBar(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    if (!hasAiKey) {
+                        OutlinedButton(
+                            onClick = onOpenAiKeys,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("watch_capture_add_ai_key_button"),
+                        ) {
+                            Text("AI Key", fontSize = 11.5.sp)
+                        }
+                    }
                     if (captureState.isCaptureActive && isPlayerMuted) {
                         OutlinedButton(
                             onClick = onUnmutePlayer,

@@ -62,6 +62,12 @@ object PlaybackAudioCaptureCoordinator {
         isAdPlaying = false,
     )
 
+    @Volatile
+    private var explicitUserPause = false
+
+    @Volatile
+    private var webStreamAudioFallbackActive = false
+
     private var captureJob: Job? = null
     private var activeProjection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
@@ -72,22 +78,49 @@ object PlaybackAudioCaptureCoordinator {
         mediaId.isNotBlank() && latestClock.videoId == mediaId &&
             PlaybackCaptureTarget.supportsSpeed(latestClock.playbackSpeed)
 
+    fun setExplicitUserPause(paused: Boolean) {
+        explicitUserPause = paused
+        if (paused) {
+            webStreamAudioFallbackActive = false
+        }
+    }
+
+    fun setTranscribingSlice(isTranscribing: Boolean) {
+        _state.update { it.copy(isTranscribingSlice = isTranscribing) }
+    }
+
     fun updatePlaybackClock(observation: PlaybackClockObservation) {
+        if (observation.videoId != latestClock.videoId) {
+            webStreamAudioFallbackActive = false
+        }
         latestClock = observation
+        if (observation.isPlaying) {
+            explicitUserPause = false
+        }
         val currentStatus = _state.value.status
         if (currentStatus == PlaybackCaptureStatus.LISTENING ||
             currentStatus == PlaybackCaptureStatus.PAUSED_OR_AD ||
             currentStatus == PlaybackCaptureStatus.SILENT_WARNING
         ) {
+            // When a cross-origin embedded web stream has audible live PCM flowing, the parent
+            // document's JS hook cannot see inside the iframe and reports isPlaying=false.
+            // Preserve LISTENING status while the active-audio fallback owns the clock.
+            val usingFallback = webStreamAudioFallbackActive &&
+                !explicitUserPause &&
+                !observation.isMuted &&
+                !observation.isAdPlaying &&
+                observation.videoId.contains(":WEB_STREAM:")
             val bufferedMs = synchronized(assemblerLock) { assembler.bufferedDurationMs }
             val nextStatus = when {
-                observation.isAdPlaying || !observation.isPlaying -> PlaybackCaptureStatus.PAUSED_OR_AD
+                observation.isAdPlaying -> PlaybackCaptureStatus.PAUSED_OR_AD
                 observation.isMuted -> PlaybackCaptureStatus.SILENT_WARNING
+                !observation.isPlaying && !usingFallback -> PlaybackCaptureStatus.PAUSED_OR_AD
                 else -> PlaybackCaptureStatus.LISTENING
             }
             val nextMessage = when {
                 observation.isAdPlaying -> "Paused capture during ad break"
                 observation.isMuted -> "Player is muted — unmute video to capture dialogue"
+                usingFallback -> "Listening (${bufferedMs / 1000}s / ${_state.value.sliceDurationSec}s) · embedded stream audio"
                 !observation.isPlaying -> "Playback paused — waiting for active playback"
                 nextStatus == PlaybackCaptureStatus.LISTENING ->
                     "Listening (${bufferedMs / 1000}s / ${_state.value.sliceDurationSec}s)"
@@ -113,7 +146,7 @@ object PlaybackAudioCaptureCoordinator {
     }
 
     fun setSliceDurationSec(seconds: Int) {
-        val clamped = seconds.coerceIn(8, 35)
+        val clamped = seconds.coerceIn(5, 35)
         synchronized(assemblerLock) { assembler.updateSliceDurationSec(clamped) }
         _state.update { it.copy(sliceDurationSec = clamped) }
     }
@@ -123,6 +156,7 @@ object PlaybackAudioCaptureCoordinator {
             it.copy(
                 status = PlaybackCaptureStatus.AWAITING_CONSENT,
                 statusMessage = "Waiting for audio capture permission and MediaProjection consent",
+                latestErrorNote = null,
             )
         }
     }
@@ -132,6 +166,7 @@ object PlaybackAudioCaptureCoordinator {
             it.copy(
                 status = PlaybackCaptureStatus.PERMISSION_DENIED,
                 statusMessage = reason,
+                latestErrorNote = reason,
             )
         }
     }
@@ -141,6 +176,7 @@ object PlaybackAudioCaptureCoordinator {
             it.copy(
                 status = PlaybackCaptureStatus.UNSUPPORTED_OS,
                 statusMessage = "AudioPlaybackCapture requires Android 10 (API 29) or newer",
+                latestErrorNote = "AudioPlaybackCapture requires Android 10 (API 29) or newer",
             )
         }
     }
@@ -150,6 +186,7 @@ object PlaybackAudioCaptureCoordinator {
             it.copy(
                 status = PlaybackCaptureStatus.ERROR,
                 statusMessage = reason,
+                latestErrorNote = reason,
             )
         }
     }
@@ -207,9 +244,12 @@ object PlaybackAudioCaptureCoordinator {
             } else {
                 current.latestArtifact
             }
+            val surfacedError = if (englishCueLines.isNotEmpty()) null else errorNote
             current.copy(
                 latestArtifact = updatedLatest,
                 recentArtifacts = updatedHistory,
+                isTranscribingSlice = false,
+                latestErrorNote = surfacedError,
             )
         }
         synchronized(wavCacheLock) {
@@ -383,6 +423,7 @@ object PlaybackAudioCaptureCoordinator {
 
     private fun runReadLoop(audioRecord: AudioRecord) {
         val readChunk = ByteArray(2048) // ~64ms at 16kHz 16-bit mono
+        val clockFallback = WebStreamAudioClockFallback()
         var lowSignalStartWallMs: Long? = null
         var lastUiPublishWallMs = 0L
 
@@ -407,8 +448,16 @@ object PlaybackAudioCaptureCoordinator {
                 if (readBytes == 0) continue
 
                 val nowWallMs = System.currentTimeMillis()
-                val clock = latestClock
+                val rawClock = latestClock
                 val (rms, peak) = CaptureSliceAssembler.computePcmRmsAndPeak(readChunk, readBytes)
+                val clock = clockFallback.resolveEffectiveClock(
+                    observedClock = rawClock,
+                    rms = rms,
+                    peak = peak,
+                    nowWallMs = nowWallMs,
+                    explicitUserPause = explicitUserPause,
+                )
+                webStreamAudioFallbackActive = clockFallback.isFallbackActive
 
                 val hasCurrentClock = clock.videoId.isNotBlank() && clock.isFreshAt(nowWallMs)
                 val hasSupportedSpeed = PlaybackCaptureTarget.supportsSpeed(clock.playbackSpeed)
@@ -446,13 +495,15 @@ object PlaybackAudioCaptureCoordinator {
                     val fillSec = (bufferedMs / 1000L).toInt()
                     val targetSec = _state.value.sliceDurationSec
                     val statusMsg = when {
-                        !hasCurrentClock -> "Waiting for a current video playback clock"
+                        !hasCurrentClock -> "Waiting for video playback audio…"
                         !hasSupportedSpeed -> "Set playback speed to 1× to capture audio"
                         clock.isAdPlaying -> "Paused capture during ad break"
                         !clock.isPlaying -> "Playback paused — waiting for audio"
                         clock.isMuted -> "Player muted — unmute video to capture voice"
                         sustainedSilence ->
-                            "No capturable audio detected — check player mute and capture permissions; stop capture before changing the audio source filter"
+                            "No capturable audio detected — unmute video or check audio permissions"
+                        clockFallback.isFallbackActive ->
+                            "Listening (${fillSec}s / ${targetSec}s) · embedded stream audio"
                         else -> "Listening (${fillSec}s / ${targetSec}s) · live 1x audio"
                     }
                     _state.update {
@@ -468,7 +519,7 @@ object PlaybackAudioCaptureCoordinator {
                 }
             }
 
-            // Flush any valid buffered tail >= 4s when stopping cleanly
+            // Flush any valid buffered tail >= 3s when stopping cleanly
             val tailEvent = synchronized(assemblerLock) { assembler.flushTailIfReady() }
             handleSliceEvent(tailEvent)
         } catch (_: CancellationException) {
@@ -478,9 +529,12 @@ object PlaybackAudioCaptureCoordinator {
                 it.copy(
                     status = PlaybackCaptureStatus.ERROR,
                     statusMessage = "Audio capture failed: ${t.message ?: t.javaClass.simpleName}",
+                    latestErrorNote = t.message ?: t.javaClass.simpleName,
                 )
             }
         } finally {
+            webStreamAudioFallbackActive = false
+            clockFallback.reset()
             runCatching {
                 if (audioRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     audioRecord.stop()
@@ -551,6 +605,7 @@ object PlaybackAudioCaptureCoordinator {
         reason: String = "Audio capture stopped",
     ) {
         stopRequested.set(true)
+        webStreamAudioFallbackActive = false
         val job = captureJob
         captureJob = null
         job?.cancel()
@@ -577,6 +632,7 @@ object PlaybackAudioCaptureCoordinator {
                 currentBufferFillMs = 0L,
                 liveRmsLevel = 0f,
                 livePeakLevel = 0f,
+                isTranscribingSlice = false,
                 statusMessage = reason,
             )
         }

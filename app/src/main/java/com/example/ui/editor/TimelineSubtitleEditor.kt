@@ -2075,7 +2075,7 @@ private fun StudioDiagnosticsTab(
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            listOf(15, 20, 30).forEach { sec ->
+                            listOf(6, 10, 15, 20, 30).forEach { sec ->
                                 FilterChip(
                                     selected = playbackCaptureState.sliceDurationSec == sec,
                                     onClick = { onSelectCaptureSliceSec(sec) },

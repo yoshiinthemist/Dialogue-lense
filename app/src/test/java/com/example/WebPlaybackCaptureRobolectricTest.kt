@@ -164,4 +164,76 @@ class WebPlaybackCaptureRobolectricTest {
         assertFalse(vm.uiState.value.isPlaying)
         assertEquals(false, vm.uiState.value.streamPlayRequest?.second)
     }
+
+    @Test
+    fun liveCapturedPastTimestampedCuesStillRenderVisibleBalloonsDuringLivePlayback() = withViewModel { vm ->
+        // Simulate playback already advanced to 11s while a 0s-6s live capture slice just finished AI.
+        vm.onWebStreamPlaybackState(11_000L, 120_000L, true)
+        val liveCue = com.example.data.model.DialogueEvent(
+            id = "live_cap_evt_1",
+            startTimeMs = 1_200L,
+            endTimeMs = 4_800L,
+            sourceText = "行くぞ！",
+            translatedText = "Let's go!",
+            speakerId = "spk_1",
+            speakerConfidence = 0.8f,
+            faceTrackId = null,
+            faceConfidence = 0f,
+            shotId = "shot_1",
+        )
+        vm.liveCapturedCaptionQueue.enqueue(listOf(liveCue))
+        vm.publishReleasedEventsToProject(
+            startMs = 0L,
+            endMs = 6_000L,
+            releasedEvents = listOf(liveCue),
+            coverageStatus = com.example.data.model.CoverageStatus.VERIFIED_DIALOGUE,
+            source = SubtitleSourceKind.AI_DRAFT,
+            speakers = listOf(
+                com.example.data.model.Speaker(
+                    id = "spk_1",
+                    defaultLabel = "Speaker A",
+                    accentIndex = 0,
+                )
+            ),
+        )
+
+        // Accurate media timestamps stay preserved on the timeline for replay/scrubbing...
+        val stored = vm.uiState.value.project.dialogueEvents.firstOrNull { it.id == "live_cap_evt_1" }
+        assertTrue(stored != null && stored.startTimeMs == 1_200L && stored.endTimeMs == 4_800L)
+        // ...AND the manga speech bubble is immediately visible on screen at currentTimeMs = 11_000L!
+        val rendered = vm.uiState.value.placedBalloons
+        assertTrue(
+            "Expected live-captured bubble to be visible at currentTimeMs=11_000ms even though slice ended at 6_000ms",
+            rendered.any { it.event.translatedText == "Let's go!" },
+        )
+    }
+
+    @Test
+    fun fragmentOnlyWebNavUpdatesDoNotRotateCaptureTargetWhilePathChangesDo() = withViewModel { vm ->
+        vm.onViewerWebNavChanged(
+            com.example.domain.analysis.WebNavigationState(
+                currentUrl = "https://example.com/watch/episode-1",
+            )
+        )
+        vm.onWebStreamPlaybackState(2_000L, 120_000L, true)
+        val initialId = PlaybackAudioCaptureCoordinator.state.value.activeVideoId
+
+        // Fragment/query tweak on the same episode URL must NOT invalidate active capture.
+        vm.onViewerWebNavChanged(
+            com.example.domain.analysis.WebNavigationState(
+                currentUrl = "https://example.com/watch/episode-1?autoplay=1#t=2",
+            )
+        )
+        vm.onWebStreamPlaybackState(2_500L, 120_000L, true)
+        assertEquals(initialId, PlaybackAudioCaptureCoordinator.state.value.activeVideoId)
+
+        // Navigating to a different episode path MUST rotate capture ownership.
+        vm.onViewerWebNavChanged(
+            com.example.domain.analysis.WebNavigationState(
+                currentUrl = "https://example.com/watch/episode-2",
+            )
+        )
+        vm.onWebStreamPlaybackState(500L, 120_000L, true)
+        assertNotEquals(initialId, PlaybackAudioCaptureCoordinator.state.value.activeVideoId)
+    }
 }

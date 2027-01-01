@@ -84,8 +84,8 @@ data class CapturedAudioSlice(
 
 data class PlaybackCaptureState(
     val status: PlaybackCaptureStatus = PlaybackCaptureStatus.IDLE,
-    val uidFilterMode: CaptureUidFilterMode = CaptureUidFilterMode.SAME_APP_UID,
-    val sliceDurationSec: Int = 15,
+    val uidFilterMode: CaptureUidFilterMode = CaptureUidFilterMode.ALL_MEDIA_USAGE,
+    val sliceDurationSec: Int = 6,
     val activeVideoId: String = "",
     val currentBufferFillMs: Long = 0L,
     val liveRmsLevel: Float = 0f,
@@ -96,6 +96,8 @@ data class PlaybackCaptureState(
     val statusMessage: String = "Audio capture idle",
     val latestArtifact: CapturedAudioArtifact? = null,
     val recentArtifacts: List<CapturedAudioArtifact> = emptyList(),
+    val isTranscribingSlice: Boolean = false,
+    val latestErrorNote: String? = null,
 ) {
     val isCaptureActive: Boolean
         get() = status == PlaybackCaptureStatus.STARTING ||

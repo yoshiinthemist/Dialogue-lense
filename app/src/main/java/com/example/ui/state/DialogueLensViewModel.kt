@@ -99,6 +99,7 @@ import com.example.domain.attribution.SpeakerAttributionEngine
 import com.example.domain.audio.CaptureUidFilterMode
 import com.example.domain.audio.CapturedAudioArtifact
 import com.example.domain.audio.CapturedAudioSlice
+import com.example.domain.audio.LiveCapturedCaptionQueue
 import com.example.domain.audio.MediaProjectionCaptureService
 import com.example.domain.audio.PlaybackAudioCaptureCoordinator
 import com.example.domain.audio.PlaybackCaptureState
@@ -263,6 +264,8 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     private var playbackCaptureNavigationGeneration = 0L
     private var pendingPlaybackCaptureConsentTarget: PlaybackCaptureTarget? = null
     private var lastViewerCaptureClock: PlaybackClockObservation? = null
+    internal val liveCapturedCaptionQueue = LiveCapturedCaptionQueue()
+    private var lastLiveQueueTickWallMs: Long = 0L
 
     internal fun configureRollingBoundaryPolicyForTest(policy: RollingBoundaryPolicy) {
         sentinelCoordinator.configurePolicy(policy)
@@ -421,7 +424,9 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         lastViewerCaptureClock = null
         processedCaptureArtifactIds.clear()
         recentCapturedContextLines.clear()
+        liveCapturedCaptionQueue.clear()
         readinessController.setLiveCaptureMode(false)
+        PlaybackAudioCaptureCoordinator.setExplicitUserPause(false)
         PlaybackAudioCaptureCoordinator.updatePlaybackClock(
             PlaybackClockObservation("", 0L, isPlaying = false, isMuted = false, isAdPlaying = false),
         )
@@ -1551,6 +1556,20 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                             )
                             if (kotlin.math.abs(sampled - state.currentTimeMs) >= 14L) {
                                 updateTimeAndLayout(sampled)
+                            } else if (liveCapturedCaptionQueue.hasActiveOrPending()) {
+                                val nowWall = System.currentTimeMillis()
+                                if (nowWall - lastLiveQueueTickWallMs >= 120L) {
+                                    lastLiveQueueTickWallMs = nowWall
+                                    recomputeBalloons()
+                                }
+                            }
+                        } else if (liveCapturedCaptionQueue.hasActiveOrPending()) {
+                            // Cross-origin embedded streams may not advance the parent DOM clock;
+                            // keep advancing and expiring live-captured manga bubbles smoothly.
+                            val nowWall = System.currentTimeMillis()
+                            if (nowWall - lastLiveQueueTickWallMs >= 120L) {
+                                lastLiveQueueTickWallMs = nowWall
+                                recomputeBalloons()
                             }
                         }
                     }
@@ -2125,7 +2144,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         displayMode: CaptionDisplayMode = _uiState.value.displayMode,
     ): Pair<List<PlacedBalloon>, VideoChapter?> {
         val ctx = contextEngine.onPlaybackPosition(project, timeMs)
-        val balloons = layoutEngine.computeLayout(
+        var balloons = layoutEngine.computeLayout(
             project = project,
             currentMs = timeMs,
             styleSettings = styleSettings,
@@ -2138,6 +2157,27 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             fixedZoneTaillessMode = displayMode == CaptionDisplayMode.FIXED_ZONES,
             detectorFrameId = lastDetectorFrameId,
         )
+        if (balloons.isEmpty() && PlaybackCaptureTarget.supports(project.videoSource.kind)) {
+            val liveProjected = liveCapturedCaptionQueue.activeProjectedEvents(
+                anchorMediaMs = timeMs,
+            )
+            if (liveProjected.isNotEmpty()) {
+                val projectedProject = project.copy(dialogueEvents = liveProjected)
+                balloons = layoutEngine.computeLayout(
+                    project = projectedProject,
+                    currentMs = timeMs,
+                    styleSettings = styleSettings,
+                    liveFaces = liveFaces,
+                    sceneEpoch = ctx.sceneMemory.sceneEpoch,
+                    hasLiveVisionSignal = ctx.sceneMemory.hasLiveVisionSignal,
+                    liveFrameObservedEmpty = ctx.sceneMemory.liveFrameObservedEmpty,
+                    activeChapterId = ctx.chapterMemory.activeChapter?.id,
+                    measuredNormalizedSizes = measuredBubbleSizes,
+                    fixedZoneTaillessMode = displayMode == CaptionDisplayMode.FIXED_ZONES,
+                    detectorFrameId = lastDetectorFrameId,
+                )
+            }
+        }
         return balloons to ctx.chapterMemory.activeChapter
     }
 
@@ -2685,8 +2725,11 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         val nextPlaying = !state.isPlaying
         if (nextPlaying) {
             lastExplicitUserPauseAtMs = 0L
+            PlaybackAudioCaptureCoordinator.setExplicitUserPause(false)
         } else {
             lastExplicitUserPauseAtMs = System.currentTimeMillis()
+            PlaybackAudioCaptureCoordinator.setExplicitUserPause(true)
+            liveCapturedCaptionQueue.clear()
         }
         val nextReadiness = if (nextPlaying) {
             executePendingAutoResumeIfNeeded(
@@ -2746,6 +2789,8 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     fun pausePlayback() {
         lastStreamPlayDispatchedAtMs = 0L
         lastExplicitUserPauseAtMs = System.currentTimeMillis()
+        PlaybackAudioCaptureCoordinator.setExplicitUserPause(true)
+        liveCapturedCaptionQueue.clear()
         val cur = _uiState.value
         val kind = cur.project.videoSource.kind
         val pausedSnap = readinessController.onUserPauseRequested(cur.currentTimeMs)
@@ -2793,6 +2838,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun seekTo(timeMs: Long) {
+        liveCapturedCaptionQueue.clear()
         val cur = _uiState.value
         val duration = cur.project.videoSource.durationMs.coerceAtLeast(1000L)
         val clamped = timeMs.coerceIn(0L, duration)
@@ -3184,6 +3230,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             return
         }
         val cur = _uiState.value
+        PlaybackAudioCaptureCoordinator.setExplicitUserPause(false)
         refreshPlaybackCaptureClock()
         try {
             MediaProjectionCaptureService.startCapture(appContext, resultCode, resultData, target.mediaId)
@@ -3194,12 +3241,16 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             return
         }
         // The engine's STARTING/LISTENING telemetry enables live mode only after native startup.
+        val hasAnyAiKey = translationAiService.hasConfiguredGeminiKey() || canUseOpenAiAudioFallback()
         _uiState.update {
             it.copy(
-                statusBanner = if (cur.isMuted) {
-                    "Starting audio capture — unmute the video player to capture spoken dialogue"
-                } else {
-                    "Starting in-app playback audio capture (1× live)"
+                statusBanner = when {
+                    !hasAnyAiKey && cur.quotaSaverMode != QuotaSaverMode.ZERO_CLOUD ->
+                        "Listening to audio — add a Gemini or OpenAI API key in AI Keys to translate into manga bubbles"
+                    cur.isMuted ->
+                        "Starting audio capture — unmute the video player to capture spoken dialogue"
+                    else ->
+                        "Live audio capture started — manga bubbles will appear as speech is translated"
                 },
             )
         }
@@ -3207,6 +3258,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     fun stopAudioPlaybackCapture() {
         pendingPlaybackCaptureConsentTarget = null
+        liveCapturedCaptionQueue.clear()
         readinessController.setLiveCaptureMode(false)
         PlaybackAudioCaptureCoordinator.requestStop(appContext)
         _uiState.update { it.copy(statusBanner = "Playback audio capture stopped") }
@@ -3421,9 +3473,17 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 modelLabel = modelUsed,
             )
         }
+        val missingKey = !translationAiService.hasConfiguredGeminiKey() && !canUseOpenAiAudioFallback()
+        val finalError = lastGeminiError ?: if (missingKey) {
+            com.example.data.ai.MissingApiKeyException(
+                "Add a Gemini or OpenAI API key in AI Keys to translate live audio.",
+            )
+        } else {
+            IllegalStateException("Cloud ASR unavailable — check your API key and network")
+        }
         return AudioSliceAsrAttempt(
-            result = Result.failure(lastGeminiError ?: IllegalStateException("Cloud ASR unavailable")),
-            providerLabel = "Firebase AI Logic",
+            result = Result.failure(finalError),
+            providerLabel = if (missingKey) "No AI Key" else "AI Provider",
             modelLabel = modelUsed,
         )
     }
@@ -3461,19 +3521,24 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
         coverageLedger.recordWindowRequested()
         coverageLedger.markInProgress(sliceStartMs, sliceEndMs)
+        PlaybackAudioCaptureCoordinator.setTranscribingSlice(true)
         val preferLite = state.quotaSaverMode == QuotaSaverMode.QUOTA_SAVER || downgradedToLiteForStream
         val aiStartNano = System.nanoTime()
 
-        val attempt = transcribeAudioSliceWithOpenAiFallback(
-            audioBytes = slice.wavBytes,
-            audioMimeType = "audio/wav",
-            chunkStartMs = sliceStartMs,
-            chunkDurationMs = artifact.durationMs,
-            project = proj,
-            preferLiteModel = preferLite,
-            glossary = (proj.glossary + state.glossaryEntries).distinctBy { it.term.trim().lowercase() },
-            priorContextLines = recentCapturedContextLines.toList(),
-        )
+        val attempt = try {
+            transcribeAudioSliceWithOpenAiFallback(
+                audioBytes = slice.wavBytes,
+                audioMimeType = "audio/wav",
+                chunkStartMs = sliceStartMs,
+                chunkDurationMs = artifact.durationMs,
+                project = proj,
+                preferLiteModel = preferLite,
+                glossary = (proj.glossary + state.glossaryEntries).distinctBy { it.term.trim().lowercase() },
+                priorContextLines = recentCapturedContextLines.toList(),
+            )
+        } finally {
+            PlaybackAudioCaptureCoordinator.setTranscribingSlice(false)
+        }
         val result = attempt.result
         val providerLabel = attempt.providerLabel
         val modelLabel = attempt.modelLabel
@@ -3506,6 +3571,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 failureReason = errMsg,
                 incrementRetry = true,
             )
+            _uiState.update { it.copy(statusBanner = errMsg) }
             syncCoverageUiState()
             return
         }
@@ -3678,6 +3744,13 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             detailed.outcome == TranscriptionOutcome.PARTIAL_SUCCESS -> CoverageStatus.PARTIAL_RECOVERY
             reviewOutcome?.coverageStatus == CoverageStatus.VERIFIED_DIALOGUE -> CoverageStatus.VERIFIED_DIALOGUE
             else -> CoverageStatus.RELEASED_FALLBACK
+        }
+        // Live 1x audio slices finish recording + AI translation a few seconds after the speech was
+        // spoken, so their accurate timeline timestamps are already behind live playback. Enqueue
+        // them in the live display projection queue so manga speech bubbles appear immediately on
+        // screen while keeping exact media timestamps on the timeline for replay/scrubbing.
+        if (eventsToPublish.isNotEmpty()) {
+            liveCapturedCaptionQueue.enqueue(eventsToPublish)
         }
         publishReleasedEventsToProject(
             startMs = sliceStartMs,
@@ -4405,13 +4478,22 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     fun onViewerWebNavChanged(nav: WebNavigationState) {
         val previousUrl = _uiState.value.viewerWebNav.currentUrl
         if (_uiState.value.project.videoSource.kind == VideoSourceKind.WEB_STREAM &&
-            previousUrl.isNotBlank() && nav.currentUrl.isNotBlank() && previousUrl != nav.currentUrl
+            previousUrl.isNotBlank() && nav.currentUrl.isNotBlank() &&
+            canonicalNavPageKey(previousUrl) != canonicalNavPageKey(nav.currentUrl)
         ) {
             playbackCaptureNavigationGeneration += 1L
             invalidatePlaybackCaptureForSourceChange()
         }
         _uiState.update { cur -> cur.copy(viewerWebNav = nav) }
         maybeAutoSyncScoutFromViewer()
+    }
+
+    private fun canonicalNavPageKey(url: String): String {
+        val withoutFragment = url.substringBefore('#').trim()
+        val parsed = runCatching { java.net.URI(withoutFragment) }.getOrNull() ?: return withoutFragment
+        val host = parsed.host.orEmpty().lowercase()
+        val path = parsed.path.orEmpty().trimEnd('/')
+        return if (host.isNotBlank()) "$host$path" else withoutFragment
     }
 
     fun onScoutWebNavChanged(nav: WebNavigationState) {
