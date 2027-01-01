@@ -28,7 +28,7 @@ class CaptureSliceAssembler(
     var sliceDurationMs: Long = sliceDurationMs.coerceIn(5_000L, 45_000L)
         private set
 
-    var uidFilterMode: CaptureUidFilterMode = CaptureUidFilterMode.SAME_APP_UID
+    var uidFilterMode: CaptureUidFilterMode = CaptureUidFilterMode.ALL_MEDIA_USAGE
 
     private val bytesPerSecond: Int = sampleRateHz * 2 // 16-bit mono
     private val pcmBuffer = ByteArrayOutputStream(bytesPerSecond * 20)
@@ -42,7 +42,7 @@ class CaptureSliceAssembler(
         get() = (pcmBuffer.size().toLong() * 1000L) / bytesPerSecond.coerceAtLeast(1)
 
     fun updateSliceDurationSec(seconds: Int) {
-        sliceDurationMs = (seconds.coerceIn(8, 35)) * 1000L
+        sliceDurationMs = (seconds.coerceIn(5, 35)) * 1000L
     }
 
     fun reset(): SliceAssemblyEvent.DiscontinuityDiscarded? {
@@ -252,9 +252,9 @@ class CaptureSliceAssembler(
 
     companion object {
         const val DEFAULT_SAMPLE_RATE_HZ = 16_000
-        const val DEFAULT_SLICE_DURATION_MS = 15_000L
+        const val DEFAULT_SLICE_DURATION_MS = 6_000L
         const val DEFAULT_OVERLAP_DURATION_MS = 1_000L
-        const val DEFAULT_MIN_FLUSH_DURATION_MS = 4_000L
+        const val DEFAULT_MIN_FLUSH_DURATION_MS = 3_000L
         const val DEFAULT_SILENCE_RMS_THRESHOLD = 0.0025f
         const val DEFAULT_SILENCE_PEAK_THRESHOLD = 0.012f
         const val SEEK_DISCONTINUITY_TOLERANCE_MS = 1_500L

@@ -10,13 +10,6 @@ import com.example.data.model.NormalizedRect
 import com.example.data.model.Speaker
 import com.example.domain.analysis.LookaheadWindowPlanner
 import com.example.domain.analysis.TranscriptionOutcome
-import com.google.firebase.Firebase
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.FinishReason
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.Tool
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
 import com.squareup.moshi.Moshi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -28,7 +21,7 @@ import kotlin.math.roundToInt
 private const val TAG = "TranslationAiService"
 
 /**
- * Raised when a single Gemini response hits its output token ceiling (FinishReason.MAX_TOKENS
+ * Raised when a single Gemini response hits its output token ceiling (finishReason == MAX_TOKENS
  * or truncated JSON output). Callers split the input batch into smaller chunks and retry on
  * Gemini rather than treating this as quota exhaustion or switching providers.
  */
@@ -112,53 +105,61 @@ data class AiAudioTranscriptionResult(
     val modelUsed: String = "",
 )
 
-class TranslationAiService {
+class TranslationAiService(
+    private val geminiClient: GeminiRestClient = GeminiRestClient(),
+    private val primaryModelName: String = AiModelConfig.GEMINI_PRIMARY_MODEL,
+    private val liteModelName: String = AiModelConfig.GEMINI_LITE_MODEL,
+) {
 
-    private val speakerUpdatesProperty = Schema.array(
-        items = Schema.obj(
+    fun hasConfiguredGeminiKey(): Boolean = geminiClient.hasApiKey()
+
+    private val speakerUpdatesProperty = GeminiSchema.array(
+        items = GeminiSchema.obj(
             properties = mapOf(
-                "slot" to Schema.enumeration(
+                "slot" to GeminiSchema.enumeration(
                     values = listOf("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"),
                     description = "Speaker slot (A-L) matching session roster"
                 ),
-                "displayName" to Schema.string(
+                "displayName" to GeminiSchema.string(
                     description = "Real name when spoken/shown/implied, OR concise 1-3 word role (max 22 chars, e.g., 'Scooter Driver', 'Radio Host', 'News Anchor')"
                 ),
-                "isRolePlaceholder" to Schema.boolean(
+                "isRolePlaceholder" to GeminiSchema.boolean(
                     description = "True if descriptive role/unconfirmed appearance, false if confirmed real character/person name"
                 ),
-                "isVisuallyConfirmed" to Schema.boolean(
-                    description = "True ONLY when the speaker's real name is visibly shown on a lower-third/chyron/title card, explicitly spoken/addressed in dialogue, or unmistakably visually confirmed on camera. NEVER guess from video title alone; set false if unconfirmed so the speaker stays dotted gray until confirmed."
+                "isVisuallyConfirmed" to GeminiSchema.boolean(
+                    description = "True ONLY when the speaker's real name is visibly shown on a lower-third/chyron/title card, explicitly spoken/addressed in dialogue, or unmistakably visually confirmed on camera."
                 ),
-                "rationale" to Schema.string(
+                "rationale" to GeminiSchema.string(
                     description = "Brief 3-8 word reason from on-screen visuals, chyron, or spoken dialogue clues"
                 ),
-                "visualVoiceNotes" to Schema.string(
+                "visualVoiceNotes" to GeminiSchema.string(
                     description = "Concise visual/voice clue for tracking across cuts (e.g. 'Man in brown blazer on right, baritone voice')"
                 ),
             ),
         ),
-        description = "Newly spotted speakers (isVisuallyConfirmed=false until name is proven on screen/audio) or mid-video real-name visual confirmations"
+        description = "Newly spotted speakers or mid-video real-name visual confirmations"
     )
 
-    private val translationResponseSchema = Schema.obj(
+    private val translationResponseSchema = GeminiSchema.obj(
         properties = mapOf(
-            "lines" to Schema.array(
-                items = Schema.obj(
+            "lines" to GeminiSchema.array(
+                items = GeminiSchema.obj(
                     properties = mapOf(
-                        "id" to Schema.string(description = "Original event id"),
-                        "naturalTranslation" to Schema.string(
-                            description = "Concise, natural subtitle translation preserving tone, register, honorifics, and dialogue continuity"
+                        "id" to GeminiSchema.string(description = "Original event id"),
+                        "naturalTranslation" to GeminiSchema.string(
+                            description = "Concise, punchy manga speech-balloon translation preserving tone, register, honorifics, slang, and dialogue continuity"
                         ),
-                        "literalTranslation" to Schema.string(
+                        "literalTranslation" to GeminiSchema.string(
                             description = "Closer word-for-word translation for language learners"
                         ),
-                        "romanization" to Schema.string(
-                            description = "Optional phonetic romanization or pronunciation guide if non-Latin script, otherwise empty string"
+                        "romanization" to GeminiSchema.string(
+                            description = "Optional phonetic romanization if non-Latin script, otherwise empty string"
                         ),
-                        "dialogueType" to Schema.enumeration(
+                        "dialogueType" to GeminiSchema.enumeration(
                             values = listOf(
                                 "SPOKEN",
+                                "OFF_SCREEN_LEFT",
+                                "OFF_SCREEN_RIGHT",
                                 "OFF_SCREEN_BEHIND",
                                 "VOICE_OVER",
                                 "NARRATION",
@@ -167,18 +168,18 @@ class TranslationAiService {
                             ),
                             description = "Inferred dialogue presentation category"
                         ),
-                        "speakerSlot" to Schema.enumeration(
-                            values = listOf("A", "B", "C", "D", "E", "F", "G", "H", "UNCERTAIN"),
-                            description = "Most likely speaker slot (A-H) inferred from conversational context, direct address, Q&A flow, register, and acoustic voice cues"
+                        "speakerSlot" to GeminiSchema.enumeration(
+                            values = listOf("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "UNCERTAIN"),
+                            description = "Most likely speaker slot (A-L) inferred from conversational context, direct address, Q&A flow, register, and acoustic voice cues"
                         ),
-                        "turnHint" to Schema.enumeration(
+                        "turnHint" to GeminiSchema.enumeration(
                             values = listOf("SAME_SPEAKER", "ALTERNATE_SPEAKER", "UNCERTAIN"),
                             description = "Conversational turn-taking hint relative to previous line"
                         ),
-                        "contextReason" to Schema.string(
+                        "contextReason" to GeminiSchema.string(
                             description = "Concise 4-8 word explanation of the conversational/audio clue identifying the speaker"
                         ),
-                        "culturalNote" to Schema.string(
+                        "culturalNote" to GeminiSchema.string(
                             description = "Optional 1-sentence note on idiom, honorific nuance, or wordplay (empty string if straightforward)"
                         ),
                     ),
@@ -189,30 +190,30 @@ class TranslationAiService {
         )
     )
 
-    private val audioTranscriptionSchema = Schema.obj(
+    private val audioTranscriptionSchema = GeminiSchema.obj(
         properties = mapOf(
-            "noSpeechConfirmed" to Schema.boolean(
+            "noSpeechConfirmed" to GeminiSchema.boolean(
                 description = "Set true ONLY when this audio clip genuinely contains zero audible speech or meaningful sound throughout the entire clip. Set false whenever any speech exists or when uncertain."
             ),
-            "cues" to Schema.array(
-                items = Schema.obj(
+            "cues" to GeminiSchema.array(
+                items = GeminiSchema.obj(
                     properties = mapOf(
-                        "startOffsetSec" to Schema.double(description = "Start offset in seconds within this audio chunk (0.0 based)"),
-                        "endOffsetSec" to Schema.double(description = "End offset in seconds within this audio chunk"),
-                        "sourceText" to Schema.string(description = "Verbatim spoken transcription or [SFX description] in source language"),
-                        "naturalTranslation" to Schema.string(description = "Concise natural translation sized for speech balloons"),
-                        "literalTranslation" to Schema.string(description = "Literal learner translation"),
-                        "romanization" to Schema.string(description = "Phonetic romanization if non-Latin, else empty string"),
-                        "dialogueType" to Schema.enumeration(
-                            values = listOf("SPOKEN", "OFF_SCREEN_BEHIND", "VOICE_OVER", "NARRATION", "SOUND_DESCRIPTION"),
+                        "startOffsetSec" to GeminiSchema.number(description = "Start offset in seconds within this audio chunk (0.0 based)"),
+                        "endOffsetSec" to GeminiSchema.number(description = "End offset in seconds within this audio chunk"),
+                        "sourceText" to GeminiSchema.string(description = "Verbatim spoken transcription or [SFX description] in source language"),
+                        "naturalTranslation" to GeminiSchema.string(description = "Concise natural manga speech-balloon translation"),
+                        "literalTranslation" to GeminiSchema.string(description = "Literal learner translation"),
+                        "romanization" to GeminiSchema.string(description = "Phonetic romanization if non-Latin, else empty string"),
+                        "dialogueType" to GeminiSchema.enumeration(
+                            values = listOf("SPOKEN", "OFF_SCREEN_LEFT", "OFF_SCREEN_RIGHT", "OFF_SCREEN_BEHIND", "VOICE_OVER", "NARRATION", "SOUND_DESCRIPTION"),
                             description = "Dialogue or ambient sound classification"
                         ),
-                        "speakerSlot" to Schema.enumeration(
-                            values = listOf("A", "B", "C", "D", "UNCERTAIN"),
+                        "speakerSlot" to GeminiSchema.enumeration(
+                            values = listOf("A", "B", "C", "D", "E", "F", "UNCERTAIN"),
                             description = "Consistent speaker label across lines in this clip"
                         ),
-                        "contextReason" to Schema.string(description = "Short 4-8 word acoustic/context clue"),
-                        "culturalNote" to Schema.string(description = "Optional 1-sentence cultural/idiom note, else empty string"),
+                        "contextReason" to GeminiSchema.string(description = "Short 4-8 word acoustic/context clue"),
+                        "culturalNote" to GeminiSchema.string(description = "Optional 1-sentence cultural/idiom/slang note, else empty string"),
                     ),
                 ),
                 description = "Chronological timed speech & SFX cues extracted from the audio"
@@ -220,23 +221,25 @@ class TranslationAiService {
         )
     )
 
-    private val speakerContextSchema = Schema.obj(
+    private val speakerContextSchema = GeminiSchema.obj(
         properties = mapOf(
-            "lines" to Schema.array(
-                items = Schema.obj(
+            "lines" to GeminiSchema.array(
+                items = GeminiSchema.obj(
                     properties = mapOf(
-                        "id" to Schema.string(description = "Original event id"),
-                        "speakerSlot" to Schema.enumeration(
-                            values = listOf("A", "B", "C", "D", "E", "F", "G", "H", "UNCERTAIN"),
-                            description = "Likely speaker slot matching roster (A-H) using visual keyframes, conversational context, and acoustic pitch/voice cues"
+                        "id" to GeminiSchema.string(description = "Original event id"),
+                        "speakerSlot" to GeminiSchema.enumeration(
+                            values = listOf("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "UNCERTAIN"),
+                            description = "Likely speaker slot matching roster (A-L) using visual keyframes, conversational context, and acoustic pitch/voice cues"
                         ),
-                        "turnHint" to Schema.enumeration(
+                        "turnHint" to GeminiSchema.enumeration(
                             values = listOf("SAME_SPEAKER", "ALTERNATE_SPEAKER", "UNCERTAIN"),
                             description = "Conversational turn relationship to prior line"
                         ),
-                        "dialogueType" to Schema.enumeration(
+                        "dialogueType" to GeminiSchema.enumeration(
                             values = listOf(
                                 "SPOKEN",
+                                "OFF_SCREEN_LEFT",
+                                "OFF_SCREEN_RIGHT",
                                 "OFF_SCREEN_BEHIND",
                                 "VOICE_OVER",
                                 "NARRATION",
@@ -245,7 +248,7 @@ class TranslationAiService {
                             ),
                             description = "Dialogue presentation type"
                         ),
-                        "contextReason" to Schema.string(
+                        "contextReason" to GeminiSchema.string(
                             description = "Short 4-8 word reason explaining visual, conversation & audio cues"
                         ),
                     ),
@@ -256,28 +259,28 @@ class TranslationAiService {
         )
     )
 
-    private val castRosterSchema = Schema.obj(
+    private val castRosterSchema = GeminiSchema.obj(
         properties = mapOf(
-            "summary" to Schema.string(
+            "summary" to GeminiSchema.string(
                 description = "Concise 1-sentence summary of who is speaking or credited in this video"
             ),
-            "assignments" to Schema.array(
-                items = Schema.obj(
+            "assignments" to GeminiSchema.array(
+                items = GeminiSchema.obj(
                     properties = mapOf(
-                        "slot" to Schema.enumeration(
+                        "slot" to GeminiSchema.enumeration(
                             values = listOf("A", "B", "C", "D", "E", "F", "G", "H"),
                             description = "Speaker slot letter"
                         ),
-                        "displayName" to Schema.string(
-                            description = "Real name when identified, OR concise movie-credit role (e.g., Host, Hot Dog Vendor, Civilian Woman 1) when unnamed"
+                        "displayName" to GeminiSchema.string(
+                            description = "Real name when identified, OR concise movie-credit role (e.g., Host, Interviewer) when unnamed"
                         ),
-                        "isRolePlaceholder" to Schema.boolean(
+                        "isRolePlaceholder" to GeminiSchema.boolean(
                             description = "True if generic movie-credit role, false if real name/handle"
                         ),
-                        "rationale" to Schema.string(
+                        "rationale" to GeminiSchema.string(
                             description = "Brief 3-8 word explanation from metadata, search, or scene clues"
                         ),
-                        "visualVoiceNotes" to Schema.string(
+                        "visualVoiceNotes" to GeminiSchema.string(
                             description = "Optional concise visual or voice trait"
                         ),
                     ),
@@ -287,126 +290,37 @@ class TranslationAiService {
         )
     )
 
-    private val model by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = translationResponseSchema
-                temperature = 0.25f
-            }
-        )
-    }
-
-    private val liteModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = translationResponseSchema
-                temperature = 0.2f
-            }
-        )
-    }
-
-    private val audioAsrModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = audioTranscriptionSchema
-                temperature = 0.2f
-                maxOutputTokens = 2048
-            }
-        )
-    }
-
-    private val liteAudioAsrModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = audioTranscriptionSchema
-                temperature = 0.2f
-                maxOutputTokens = 2048
-            }
-        )
-    }
-
-    private val contextAttributionModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = speakerContextSchema
-                temperature = 0.2f
-            }
-        )
-    }
-
-    private val liteContextAttributionModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = speakerContextSchema
-                temperature = 0.2f
-            }
-        )
-    }
-
-    private val searchGroundedCastModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            tools = listOf(Tool.googleSearch()),
-            generationConfig = generationConfig {
-                temperature = 0.2f
-            }
-        )
-    }
-
-    private val castRosterModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = castRosterSchema
-                temperature = 0.2f
-            }
-        )
-    }
-
-    private val youtubeVideoTranscriptionSchema = Schema.obj(
+    private val youtubeVideoTranscriptionSchema = GeminiSchema.obj(
         properties = mapOf(
-            "summary" to Schema.string(
+            "summary" to GeminiSchema.string(
                 description = "Concise 1-sentence overview of the speakers and scene in this video segment"
             ),
-            "noSpeechConfirmed" to Schema.boolean(
+            "noSpeechConfirmed" to GeminiSchema.boolean(
                 description = "Set true ONLY when you listened to the entire requested segment and confirmed there is genuinely zero audible speech or meaningful sound. NEVER set true if speech exists or if uncertain."
             ),
             "speakerUpdates" to speakerUpdatesProperty,
-            "cues" to Schema.array(
-                items = Schema.obj(
+            "cues" to GeminiSchema.array(
+                items = GeminiSchema.obj(
                     properties = mapOf(
-                        "startSec" to Schema.double(
+                        "startSec" to GeminiSchema.number(
                             description = "Absolute start timestamp in seconds within the full YouTube video (e.g. 12.5)"
                         ),
-                        "endSec" to Schema.double(
+                        "endSec" to GeminiSchema.number(
                             description = "Absolute end timestamp in seconds within the full YouTube video (e.g. 15.2)"
                         ),
-                        "sourceText" to Schema.string(
+                        "sourceText" to GeminiSchema.string(
                             description = "Verbatim spoken line or concise [SFX / music] description in the spoken language"
                         ),
-                        "naturalTranslation" to Schema.string(
+                        "naturalTranslation" to GeminiSchema.string(
                             description = "Concise natural line in the target language sized for a comic speech balloon"
                         ),
-                        "literalTranslation" to Schema.string(
+                        "literalTranslation" to GeminiSchema.string(
                             description = "Closer literal translation if translating, else empty string"
                         ),
-                        "romanization" to Schema.string(
+                        "romanization" to GeminiSchema.string(
                             description = "Phonetic romanization if non-Latin script, else empty string"
                         ),
-                        "dialogueType" to Schema.enumeration(
+                        "dialogueType" to GeminiSchema.enumeration(
                             values = listOf(
                                 "SPOKEN",
                                 "OFF_SCREEN_LEFT",
@@ -418,11 +332,11 @@ class TranslationAiService {
                             ),
                             description = "Dialogue or ambient sound classification"
                         ),
-                        "speakerSlot" to Schema.enumeration(
+                        "speakerSlot" to GeminiSchema.enumeration(
                             values = listOf("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "UNCERTAIN"),
                             description = "Consistent speaker slot letter matching voice and on-screen person, or UNCERTAIN if brief clip voice / unclear"
                         ),
-                        "speakerPosition" to Schema.enumeration(
+                        "speakerPosition" to GeminiSchema.enumeration(
                             values = listOf(
                                 "LEFT",
                                 "CENTER_LEFT",
@@ -436,13 +350,13 @@ class TranslationAiService {
                             ),
                             description = "Where the active speaker appears on screen during this line"
                         ),
-                        "anchorX" to Schema.double(
+                        "anchorX" to GeminiSchema.number(
                             description = "Normalized horizontal screen position of the speaking person's MOUTH center (0.12=far left, 0.50=center, 0.88=far right)"
                         ),
-                        "anchorY" to Schema.double(
+                        "anchorY" to GeminiSchema.number(
                             description = "Normalized vertical screen position of the speaking person's LIPS/MOUTH (0.16..0.34 in normal studio/desk/waist-up shots, 0.35..0.52 only if head is vertically centered/close-up, NEVER chest/tie/shoulders)"
                         ),
-                        "deadSpaceZone" to Schema.enumeration(
+                        "deadSpaceZone" to GeminiSchema.enumeration(
                             values = listOf(
                                 "AUTO",
                                 "TOP_LEFT",
@@ -456,21 +370,21 @@ class TranslationAiService {
                             ),
                             description = "Cleanest open background dead-space pocket (empty wall, sky, open margin) near the speaker with ZERO faces, hands, or graphics"
                         ),
-                        "avoidBoxes" to Schema.array(
-                            items = Schema.obj(
+                        "avoidBoxes" to GeminiSchema.array(
+                            items = GeminiSchema.obj(
                                 properties = mapOf(
-                                    "left" to Schema.double(description = "Normalized left edge 0..1"),
-                                    "top" to Schema.double(description = "Normalized top edge 0..1"),
-                                    "right" to Schema.double(description = "Normalized right edge 0..1"),
-                                    "bottom" to Schema.double(description = "Normalized bottom edge 0..1"),
+                                    "left" to GeminiSchema.number(description = "Normalized left edge 0..1"),
+                                    "top" to GeminiSchema.number(description = "Normalized top edge 0..1"),
+                                    "right" to GeminiSchema.number(description = "Normalized right edge 0..1"),
+                                    "bottom" to GeminiSchema.number(description = "Normalized bottom edge 0..1"),
                                 ),
                             ),
                             description = "Optional boxes for OTHER visible faces (non-speakers) or on-screen chyrons/lower-thirds to avoid covering"
                         ),
-                        "contextReason" to Schema.string(
+                        "contextReason" to GeminiSchema.string(
                             description = "Short 3-8 word visual/audio clue for speaker or delivery"
                         ),
-                        "culturalNote" to Schema.string(
+                        "culturalNote" to GeminiSchema.string(
                             description = "Optional 1-sentence note on idiom or nuance, else empty string"
                         ),
                     ),
@@ -480,43 +394,33 @@ class TranslationAiService {
         )
     )
 
-    private val youtubeVideoModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = youtubeVideoTranscriptionSchema
-                temperature = 0.2f
-            }
-        )
-    }
-
-    private val liteYoutubeVideoModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = youtubeVideoTranscriptionSchema
-                temperature = 0.2f
-            }
-        )
-    }
-
-    private val liteHeartbeatPingModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = generationConfig {
-                maxOutputTokens = 8
-                temperature = 0.0f
-            }
-        )
+    suspend fun testConnection(): Result<String> {
+        val startedMs = android.os.SystemClock.elapsedRealtime()
+        return pingFlashLiteHealth().map { elapsed ->
+            val ms = elapsed.coerceAtLeast(1L)
+            AppCheckDiagnostics.updateStatus("Gemini Direct API", "$liteModelName · ${ms}ms", true)
+            "Connected to $liteModelName (${ms}ms)"
+        }.onFailure { err ->
+            AppCheckDiagnostics.updateStatus(
+                "Gemini Direct API",
+                err.message?.take(60) ?: "Connection failed",
+                false,
+            )
+        }
     }
 
     suspend fun pingFlashLiteHealth(): Result<Long> {
         val startedMs = android.os.SystemClock.elapsedRealtime()
         return try {
             withTimeout(10_000L) {
-                liteHeartbeatPingModel.generateContent("OK")
+                geminiClient.generateContent(
+                    modelName = liteModelName,
+                    parts = listOf(GeminiPart.Text("OK")),
+                    generationConfig = GeminiGenerationConfig(
+                        maxOutputTokens = 8,
+                        temperature = 0.0f,
+                    ),
+                )
             }
             val elapsed = (android.os.SystemClock.elapsedRealtime() - startedMs).coerceAtLeast(1L)
             Result.success(elapsed)
@@ -584,11 +488,11 @@ class TranslationAiService {
             } else ""
 
             val taskInstruction = if (isSameLanguage) {
-                "Watch and listen carefully to this YouTube video from ${windowStartSec}s to ${windowEndSec}s (total length ~${totalDurationSec}s). Absorb every spoken word, who said it, where their mouth is on screen, shot cutaways, and notable sound/music cues in $targetLanguage for spatial speech balloons."
+                "Watch and listen carefully to this YouTube video from ${windowStartSec}s to ${windowEndSec}s (total length ~${totalDurationSec}s). Absorb every spoken word, who said it, where their mouth is on screen, shot cutaways, and notable sound/music cues in $targetLanguage for spatial manga speech balloons."
             } else if (sourceLanguage.equals("Auto-Detect", ignoreCase = true)) {
-                "Watch and listen carefully to this YouTube video from ${windowStartSec}s to ${windowEndSec}s (total length ~${totalDurationSec}s). Detect the spoken language, transcribe every spoken word in the original language into sourceText, and translate naturally into $targetLanguage in naturalTranslation (never copy untranslated non-$targetLanguage text into naturalTranslation), identifying who is speaking, mouth coordinates, and cutaways."
+                "Watch and listen carefully to this YouTube video from ${windowStartSec}s to ${windowEndSec}s (total length ~${totalDurationSec}s). Detect the spoken language, transcribe every spoken word in the original language into sourceText, and translate naturally like a sharp manga localization into $targetLanguage in naturalTranslation (never copy untranslated non-$targetLanguage text into naturalTranslation), identifying who is speaking, mouth coordinates, and cutaways."
             } else {
-                "Watch and listen carefully to this YouTube video from ${windowStartSec}s to ${windowEndSec}s (total length ~${totalDurationSec}s). Absorb every spoken word (source hint: $sourceLanguage), transcribe into sourceText, translate naturally into $targetLanguage in naturalTranslation, identify who is speaking, where their mouth is on screen, and shot cutaways for spatial speech balloons."
+                "Watch and listen carefully to this YouTube video from ${windowStartSec}s to ${windowEndSec}s (total length ~${totalDurationSec}s). Absorb every spoken word (source hint: $sourceLanguage), transcribe into sourceText, translate naturally like a sharp manga localization into $targetLanguage in naturalTranslation, identify who is speaking, where their mouth is on screen, and shot cutaways for spatial speech balloons."
             }
 
             val promptText = buildString {
@@ -603,24 +507,42 @@ class TranslationAiService {
                 if (glossaryBlock.isNotBlank()) append(glossaryBlock)
                 appendLine("Rules:")
                 appendLine("1. Output EVERY spoken sentence, short interjection, repeated exclamation, and cross-talk turn occurring STRICTLY between ${windowStartSec}s and ${windowEndSec}s using accurate ABSOLUTE video timestamps in seconds (between ${windowStartSec}.0 and ${windowEndSec}.0 — never reset timestamps to 0, and NEVER echo dialogue from earlier minutes outside ${windowStartSec}s–${windowEndSec}s). If two speakers or the same speaker legitimately repeat a line at distinct moments inside this segment, emit BOTH occurrences with their exact timestamps.")
-                appendLine("2. Break speech into crisp, compact 1-2 line speech-balloon cues (ideally 6-14 words, 1.4s to 4.0s each) matching exact speech timing with no missing stretches.")
-                appendLine("3. STRICT SPEAKER CONSISTENCY: Match each line to speakerSlot (A-L) by face/lip movement and voice timbre. NEVER assign a new person (such as someone in an embedded news/podcast/video clip) to a slot already occupied by a different person! Either assign them the next unused slot letter (up to L) and register them in speakerUpdates, OR output speakerSlot=UNCERTAIN if they only speak briefly or all 12 slots are taken.")
-                appendLine("4. ACCURATE LIPS/MOUTH POSITION & DEAD SPACE: Report the speaking person's actual LIPS/MOUTH center via speakerPosition AND anchorX (0.12..0.88) and anchorY (typically 0.18..0.38 in seated panel/medium shots; NEVER report chest/suit/tie coordinates below the chin) ONLY when you visually confirm THAT person's lips are moving in sync with those words. Also set deadSpaceZone to the cleanest unobstructed background pocket (empty wall/margin/upper corner) that avoids ALL faces, hair/foreheads, hands, and on-screen graphics, and populate avoidBoxes with bounding boxes for ALL visible heads/faces (speaker + bystanders) and lower-third chyrons/text banners so bubbles never clip anyone.")
-                appendLine("5. STRICT VISUAL CONFIRMATION (NO MISATTRIBUTIONS!): In speakerUpdates, set isVisuallyConfirmed=true and isRolePlaceholder=false ONLY when you have DIRECT in-video proof of that specific person's real name (an on-screen lower-third/chyron/title card, explicit spoken introduction/address like 'Welcome Michael' or 'I'm Roy', or unmistakable visual match). NEVER guess or stamp a celebrity name from the video title onto a panelist/host who is NOT that person! Until visually confirmed, set isVisuallyConfirmed=false, isRolePlaceholder=true, give a brief appearance/role note in visualVoiceNotes (e.g. 'Man in brown blazer, right seat') so the app keeps them dotted gray until visually confirmed in this or a later window.")
-                appendLine("6. Mark non-speech sound/music cues (e.g. '[applause]', '[♪ upbeat synth music]') with dialogueType=SOUND_DESCRIPTION and speakerSlot=UNCERTAIN.")
-                appendLine("7. CUTAWAY & REACTION-SHOT CONTINUITY (CRITICAL!): Whenever the camera shows a host or panelist LISTENING SILENTLY, smiling, nodding, or holding cards while a DIFFERENT person's voice speaks off-screen (or during B-roll), NEVER output dialogueType=SPOKEN or point anchorX/anchorY at the silent listener! SPLIT at the exact cut timestamp, KEEP the actual voice's speakerSlot, and tag the cutaway portion as OFF_SCREEN_LEFT, OFF_SCREEN_RIGHT, or OFF_SCREEN_BEHIND.")
+                appendLine("2. Break speech into crisp, compact 1-2 line manga speech-balloon cues (ideally 6-14 words, 1.4s to 4.0s each) matching exact speech timing with no missing stretches.")
+                appendLine("3. STRICT SPEAKER CONSISTENCY: Match each line to speakerSlot (A-L) by face/lip movement and voice timbre. NEVER assign a new person to a slot already occupied by a different person! Either assign them the next unused slot letter (up to L) and register them in speakerUpdates, OR output speakerSlot=UNCERTAIN.")
+                appendLine("4. ACCURATE LIPS/MOUTH POSITION & DEAD SPACE: Report the speaking person's actual LIPS/MOUTH center via speakerPosition AND anchorX (0.12..0.88) and anchorY (0.18..0.38 in medium shots; NEVER chest/suit/tie below chin) ONLY when you visually confirm THAT person's lips are moving. Set deadSpaceZone to the cleanest unobstructed background pocket and populate avoidBoxes for all visible faces and lower-thirds.")
+                appendLine("5. STRICT VISUAL CONFIRMATION: In speakerUpdates, set isVisuallyConfirmed=true ONLY when you have direct in-video proof of that person's real name. Otherwise set isVisuallyConfirmed=false, isRolePlaceholder=true, and include visualVoiceNotes.")
+                appendLine("6. Mark non-speech sound/music cues (e.g. '[applause]', '[♪ tense synth]', '[SFX: THUD]') with dialogueType=SOUND_DESCRIPTION and speakerSlot=UNCERTAIN.")
+                appendLine("7. CUTAWAY & REACTION-SHOT CONTINUITY: Whenever the camera shows a listener while another voice speaks off-screen, split at the exact cut timestamp, keep the voice's speakerSlot, and tag as OFF_SCREEN_LEFT, OFF_SCREEN_RIGHT, or OFF_SCREEN_BEHIND.")
                 appendLine("8. ONLY if there is genuinely zero audible speech or meaningful sound anywhere in ${windowStartSec}s–${windowEndSec}s, return an empty cues array AND set noSpeechConfirmed=true. Otherwise set noSpeechConfirmed=false.")
+                appendLine("9. ALREADY-ENGLISH RULE: Whenever target output language is English and a spoken sentence is ALREADY in English (including English words inside a mixed-language video), preserve that English sentence verbatim in naturalTranslation instead of paraphrasing or altering it.")
             }
 
             val youtubeWatchUrl = "https://www.youtube.com/watch?v=$cleanId"
-            val requestContent = content {
-                fileData(youtubeWatchUrl, "video/mp4")
-                text(promptText)
-            }
-
-            val activeYtModel = if (preferLiteModel) liteYoutubeVideoModel else youtubeVideoModel
+            val activeModelName = if (preferLiteModel) liteModelName else primaryModelName
             val response = withTimeout(75_000L) {
-                activeYtModel.generateContent(requestContent)
+                geminiClient.generateContent(
+                    modelName = activeModelName,
+                    parts = listOf(
+                        GeminiPart.YouTubeFileData(
+                            watchUrl = youtubeWatchUrl,
+                            startOffsetSec = windowStartSec.coerceAtLeast(0),
+                            endOffsetSec = windowEndSec.coerceAtLeast(windowStartSec + 1),
+                        ),
+                        GeminiPart.Text(promptText),
+                    ),
+                    generationConfig = GeminiGenerationConfig(
+                        responseMimeType = "application/json",
+                        responseSchema = youtubeVideoTranscriptionSchema,
+                        temperature = 0.2f,
+                    ),
+                )
+            }
+            if (response.finishReason == "MAX_TOKENS") {
+                return Result.failure(
+                    OutputLimitTruncatedException(
+                        "Gemini YouTube transcription reached MAX_TOKENS for ${windowStartSec}s-${windowEndSec}s."
+                    )
+                )
             }
             val rawJson = response.text
                 ?: return Result.failure(IllegalStateException("Gemini returned an empty transcript response."))
@@ -661,7 +583,7 @@ class TranslationAiService {
             val sampleText = transcriptSample.take(16).joinToString("\n") { evt ->
                 "  [${evt.startTimeMs / 1000}s] (${evt.speakerId ?: "?"}) ${evt.sourceText}"
             }
-            val slotHints = speakers.take(4).mapIndexed { idx, spk ->
+            val slotHints = speakers.take(8).mapIndexed { idx, spk ->
                 "Slot ${('A' + idx)}: current=\"${spk.displayName}\", locked=${spk.isLocked}"
             }.joinToString("\n")
 
@@ -681,35 +603,32 @@ class TranslationAiService {
                     }
                     appendLine("List likely speakers/participants and any role context clearly.")
                 }
-                val researchContent = content {
+                val researchParts = buildList {
                     shotKeyframes.take(3).forEach { (shotId, bmp) ->
-                        text("Scene frame ($shotId):")
-                        image(bmp)
+                        add(GeminiPart.Text("Scene frame ($shotId):"))
+                        add(GeminiPart.BitmapImage(bmp))
                     }
-                    text(researchPrompt)
+                    add(GeminiPart.Text(researchPrompt))
                 }
                 val searchRes = runCatching {
                     withTimeout(18_000L) {
-                        searchGroundedCastModel.generateContent(researchContent)
+                        geminiClient.generateContent(
+                            modelName = primaryModelName,
+                            parts = researchParts,
+                            generationConfig = GeminiGenerationConfig(temperature = 0.2f),
+                            enableGoogleSearch = true,
+                        )
                     }
                 }.getOrNull()
                 if (searchRes != null) {
                     groundedNotes = searchRes.text.orEmpty().trim()
-                    val gm = searchRes.candidates.firstOrNull()?.groundingMetadata
-                    gm?.webSearchQueries?.let { queries.addAll(it.filter { q -> q.isNotBlank() }) }
-                    gm?.groundingChunks?.forEach { chunk ->
-                        val web = chunk.web
-                        val label = listOfNotNull(
-                            web?.title?.takeIf { it.isNotBlank() },
-                            web?.uri?.takeIf { it.isNotBlank() },
-                        ).joinToString(" · ")
-                        if (label.isNotBlank()) sources.add(label)
-                    }
+                    queries.addAll(searchRes.groundingQueries)
+                    sources.addAll(searchRes.groundingSources)
                 }
             }
 
             val extractionPrompt = buildString {
-                appendLine("Map slots A, B, C, D to speaker names inspired by movie cast credits.")
+                appendLine("Map slots A through H to speaker names inspired by movie cast credits.")
                 if (title.isNotBlank()) appendLine("Video Title: $title")
                 if (channelName.isNotBlank()) appendLine("Channel/Creator: $channelName")
                 if (description.isNotBlank()) appendLine("Description: ${description.take(600)}")
@@ -727,18 +646,26 @@ class TranslationAiService {
                 }
                 appendLine("Rules:")
                 appendLine("1. If a real name/channel host/character name is confidently known from title, metadata, search, dialogue intro ('I'm Maya'), or nameplate visible in a frame, use that concise name (1-3 words max) and set isRolePlaceholder=false.")
-                appendLine("2. If the speaker is unnamed or incidental, take inspiration from movie cast credits and assign a crisp descriptive role such as 'Host', 'Hot Dog Vendor', 'Civilian Woman 1', 'Interviewer', 'Security Guard', 'Caller' and set isRolePlaceholder=true.")
-                appendLine("3. Never output 'Speaker A', 'Speaker B', or 'Unknown'. Always give each active slot either a real name or a movie-credit role.")
+                appendLine("2. If the speaker is unnamed or incidental, assign a crisp descriptive role such as 'Host', 'Interviewer', 'Guest' and set isRolePlaceholder=true.")
+                appendLine("3. Never output 'Speaker A', 'Speaker B', or 'Unknown'. Always give each active slot either a real name or a concise role.")
             }
-            val extractionContent = content {
+            val extractionParts = buildList {
                 shotKeyframes.take(3).forEach { (shotId, bmp) ->
-                    text("Scene frame ($shotId):")
-                    image(bmp)
+                    add(GeminiPart.Text("Scene frame ($shotId):"))
+                    add(GeminiPart.BitmapImage(bmp))
                 }
-                text(extractionPrompt)
+                add(GeminiPart.Text(extractionPrompt))
             }
             val rosterResponse = withTimeout(18_000L) {
-                castRosterModel.generateContent(extractionContent)
+                geminiClient.generateContent(
+                    modelName = primaryModelName,
+                    parts = extractionParts,
+                    generationConfig = GeminiGenerationConfig(
+                        responseMimeType = "application/json",
+                        responseSchema = castRosterSchema,
+                        temperature = 0.2f,
+                    ),
+                )
             }
             val rawJson = rosterResponse.text
                 ?: return Result.success(
@@ -748,22 +675,24 @@ class TranslationAiService {
                     )
                 )
 
-            val root = JSONObject(rawJson)
+            val root = parseJsonObjectLenient(rawJson)
             val summary = root.optString("summary", "").trim()
             val arr = root.optJSONArray("assignments")
+            val validCastSlots = setOf("A", "B", "C", "D", "E", "F", "G", "H")
             val assignments = buildList {
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
                         val obj = arr.getJSONObject(i)
-                        val slot = obj.optString("slot", "").trim()
+                        val slot = obj.optString("slot", "").trim().uppercase()
                         val displayName = obj.optString("displayName", "").trim()
-                        if (slot in listOf("A", "B", "C", "D") && displayName.isNotBlank()) {
+                        if (slot in validCastSlots && displayName.isNotBlank()) {
                             add(
                                 AiCastSlotAssignment(
                                     slot = slot,
                                     displayName = displayName.take(28),
                                     isRolePlaceholder = obj.optBoolean("isRolePlaceholder", false),
                                     rationale = obj.optString("rationale", "").trim(),
+                                    visualVoiceNotes = obj.optString("visualVoiceNotes", "").trim().take(80),
                                 )
                             )
                         }
@@ -819,6 +748,7 @@ class TranslationAiService {
         preferLiteModel: Boolean = true,
         chunkDurationMs: Long = 0L,
         priorContextLines: List<String> = emptyList(),
+        knownSpeakers: List<Speaker> = emptyList(),
     ): Result<AiAudioTranscriptionResult> {
         if (wavBytes.isEmpty()) {
             return Result.success(
@@ -836,6 +766,8 @@ class TranslationAiService {
                 }
             } else ""
 
+            val speakerRosterBlock = LanguageDetectionHelper.buildVideoWideSpeakerRosterBlock(knownSpeakers)
+
             val continuityBlock = if (priorContextLines.isNotEmpty()) {
                 buildString {
                     appendLine("Immediately preceding dialogue context (do NOT repeat these unless spoken again in this clip; use only for pronoun/speaker/name consistency):")
@@ -846,51 +778,76 @@ class TranslationAiService {
             val isSameLanguageEnhancement = !sourceLanguage.equals("Auto-Detect", ignoreCase = true) &&
                 sourceLanguage.equals(targetLanguage, ignoreCase = true)
             val taskLine = if (isSameLanguageEnhancement) {
-                "Refine, tighten, and annotate all spoken dialogue and ambient sound cues cleanly in $targetLanguage for Deaf/hard-of-hearing viewers."
+                "Refine, tighten, and annotate all spoken dialogue and ambient sound cues cleanly in $targetLanguage for spatial manga speech balloons."
             } else {
-                "Transcribe all spoken dialogue and significant sound effects from this audio clip in its spoken language (into sourceText) and translate into $targetLanguage (into naturalTranslation)."
+                "Transcribe all spoken dialogue and significant sound effects from this audio clip verbatim in its spoken language (into sourceText) and localize naturally like a sharp manga translation into $targetLanguage (into naturalTranslation)."
             }
             val promptText = """
                 $taskLine
                 Source language hint: $sourceLanguage
                 Target output language: $targetLanguage
+                $speakerRosterBlock
                 $glossaryBlock
                 $continuityBlock
                 Rules:
-                - Segment into crisp 1-2 line subtitle cues with accurate startOffsetSec and endOffsetSec relative to start of this audio chunk (0.0s).
-                - Keep naturalTranslation concise and evocative for Deaf/hard-of-hearing cinema viewers reading inside spatial speech balloons.
-                - Use SOUND_DESCRIPTION for impactful ambient SFX, music shifts, and emotional vocal non-speech sounds (e.g. "[rain patters softly]", "[♪ tense strings swell]", "[door slams]", "[sighs quietly]") so viewers feel the sonic atmosphere.
-                - Prefix softly murmured lines with calm natural wording and flag clear off-screen voices as OFF_SCREEN_BEHIND.
-                - Assign consistent speakerSlot (A/B/C/D) by vocal timbre & turn-taking. Preserve legitimate repeated phrases at distinct timestamps.
+                - Segment into crisp, punchy 1-2 line manga speech-balloon cues with accurate startOffsetSec and endOffsetSec relative to start of this audio chunk (0.0s).
+                - ALREADY-ENGLISH RULE: If target output language is English and a spoken sentence is ALREADY in English, copy it verbatim into naturalTranslation without rewording or paraphrasing it.
+                - Keep non-English naturalTranslation lively, idiomatic, and concise for comic/manga speech balloons—preserve casual vs. polite register, Japanese slang/colloquialisms, honorific nuance, and emotional cadence instead of stiff textbook phrasing.
+                - Never hallucinate unrelated words during music, laughter, or noisy pauses; transcribe only genuinely audible speech.
+                - Use SOUND_DESCRIPTION for impactful ambient SFX, music shifts, and non-speech vocal reactions (e.g. "[SFX: SLAM!]", "[laughs softly]", "[♪ tense strings]").
+                - Flag clear off-screen voices as OFF_SCREEN_BEHIND.
+                - VIDEO-WIDE SPEAKER CONSISTENCY: Assign consistent speakerSlot (A-L) by vocal timbre & turn-taking, reusing the exact slots from VIDEO-WIDE SPEAKER MEMORY whenever a returning speaker talks. Preserve legitimate repeated phrases at distinct timestamps.
                 - ONLY set noSpeechConfirmed=true if the entire audio clip genuinely contains zero audible speech or meaningful sound. Otherwise set noSpeechConfirmed=false.
-                - Include a brief culturalNote only if there is an idiom, honorific nuance, or slang worth noting.
+                - Include a brief culturalNote only if there is a Japanese idiom, honorific nuance, or slang worth explaining.
             """.trimIndent()
 
-            val promptContent = content {
-                inlineData(wavBytes, audioMimeType)
-                text(promptText)
-            }
+            val parts = listOf(
+                GeminiPart.InlineData(bytes = wavBytes, mimeType = audioMimeType),
+                GeminiPart.Text(promptText),
+            )
+            val genCfg = GeminiGenerationConfig(
+                responseMimeType = "application/json",
+                responseSchema = audioTranscriptionSchema,
+                temperature = 0.2f,
+                maxOutputTokens = 2048,
+            )
 
-            val primaryModel = if (preferLiteModel) liteAudioAsrModel else audioAsrModel
-            val primaryName = if (preferLiteModel) "gemini-3.5-flash-lite" else "gemini-3.8-flash"
+            val primaryName = if (preferLiteModel) liteModelName else primaryModelName
             var usedModelName = primaryName
             val response = try {
                 withTimeout(60_000L) {
-                    primaryModel.generateContent(promptContent)
+                    geminiClient.generateContent(
+                        modelName = primaryName,
+                        parts = parts,
+                        generationConfig = genCfg,
+                    )
                 }
             } catch (primaryErr: Exception) {
                 if (primaryErr is CancellationException && primaryErr !is TimeoutCancellationException) {
                     throw primaryErr
                 }
-                if (!preferLiteModel && !isQuotaOrCreditExhaustedError(primaryErr) && !isAppCheckTransientError(primaryErr)) {
-                    Log.w(TAG, "Primary audio ASR failed; retrying with gemini-3.5-flash-lite", primaryErr)
-                    usedModelName = "gemini-3.5-flash-lite"
+                if (!preferLiteModel &&
+                    !isQuotaOrCreditExhaustedError(primaryErr) &&
+                    primaryErr !is MissingApiKeyException &&
+                    primaryErr !is InvalidApiKeyException
+                ) {
+                    Log.w(TAG, "Primary audio ASR failed; retrying with $liteModelName", primaryErr)
+                    usedModelName = liteModelName
                     withTimeout(60_000L) {
-                        liteAudioAsrModel.generateContent(promptContent)
+                        geminiClient.generateContent(
+                            modelName = liteModelName,
+                            parts = parts,
+                            generationConfig = genCfg,
+                        )
                     }
                 } else {
                     throw primaryErr
                 }
+            }
+            if (response.finishReason == "MAX_TOKENS") {
+                return Result.failure(
+                    OutputLimitTruncatedException("Gemini audio transcription hit MAX_TOKENS limit.")
+                )
             }
             val rawJson = response.text
                 ?: return Result.failure(IllegalStateException("Audio transcription returned an empty response."))
@@ -932,9 +889,9 @@ class TranslationAiService {
                 sourceLanguage.equals(targetLanguage, ignoreCase = true)
             val payload = buildString {
                 if (isSameLanguage) {
-                    appendLine("You are refining and enriching $targetLanguage film/video subtitles into crisp, Deaf-friendly spatial manga speech balloons with speaker attribution, off-screen flags, and [SFX / music] cues.")
+                    appendLine("You are refining and enriching $targetLanguage video subtitles into crisp, punchy spatial manga speech balloons with speaker attribution, off-screen flags, and [SFX / music] cues.")
                 } else {
-                    appendLine("You are translating video dialogue into $targetLanguage for spatial manga speech balloons and attributing speakers using conversational context + audio cues.")
+                    appendLine("You are localizing video dialogue into $targetLanguage like a natural manga translation for spatial speech balloons, attributing speakers using conversational context + audio cues.")
                 }
                 appendLine("Source language: $sourceLanguage")
                 appendLine("Target language: $targetLanguage")
@@ -943,7 +900,7 @@ class TranslationAiService {
                 }
                 if (speakers.isNotEmpty()) {
                     appendLine("Known session speaker roster:")
-                    speakers.forEachIndexed { idx, spk ->
+                    speakers.take(12).forEachIndexed { idx, spk ->
                         val slot = ('A' + idx).toString()
                         val voiceNote = spk.voicePitchHz?.let { " | typical pitch ~${it.roundToInt()}Hz" } ?: ""
                         val roleTag = if (spk.isRolePlaceholder) " [movie-credit role, upgrade if real name spoken]" else ""
@@ -964,12 +921,12 @@ class TranslationAiService {
                     }
                 }
                 appendLine("Rules:")
-                appendLine("1. Preserve tone, speaker personality, honorifics, humor, and sentence continuity across lines.")
-                appendLine("2. Keep naturalTranslation concise enough to read comfortably in a tight speech balloon.")
+                appendLine("1. Preserve tone, speaker personality, honorifics, slang, humor, and sentence continuity across lines.")
+                appendLine("2. Keep naturalTranslation punchy and concise enough to read comfortably in a tight manga speech balloon.")
                 appendLine("3. Provide literalTranslation and romanization (empty string if source already uses Latin script).")
-                appendLine("4. Infer speakerSlot (A/B/C/D) & turnHint using conversational Q&A pairs, direct-name address (calling 'Kenji' means the OTHER speaker is speaking), speech register/pronouns, and acoustic voice pitch/cluster cues.")
+                appendLine("4. Infer speakerSlot (A-L) & turnHint using conversational Q&A pairs, direct-name address, speech register/pronouns, and acoustic voice pitch/cluster cues.")
                 appendLine("5. Put a crisp 4-8 word clue in contextReason and an optional 1-sentence culturalNote if there is an idiom/honorific/slang nuance.")
-                appendLine("6. If dialogue reveals a real name or better movie-credit role (e.g., 'Hot Dog Vendor', 'Civilian Woman 1', or a spoken name) for a generic/placeholder slot, emit an item in speakerUpdates.")
+                appendLine("6. If dialogue reveals a real name or better movie-credit role for a generic/placeholder slot, emit an item in speakerUpdates.")
                 appendLine()
                 appendLine("Dialogue segments to translate:")
                 events.forEachIndexed { index, evt ->
@@ -977,12 +934,19 @@ class TranslationAiService {
                 }
             }
 
-            val activeTranslationModel = if (preferLiteModel) liteModel else model
-            val response = withTimeout(20_000L) {
-                activeTranslationModel.generateContent(payload)
+            val activeModelName = if (preferLiteModel) liteModelName else primaryModelName
+            val response = withTimeout(25_000L) {
+                geminiClient.generateContent(
+                    modelName = activeModelName,
+                    parts = listOf(GeminiPart.Text(payload)),
+                    generationConfig = GeminiGenerationConfig(
+                        responseMimeType = "application/json",
+                        responseSchema = translationResponseSchema,
+                        temperature = if (preferLiteModel) 0.2f else 0.25f,
+                    ),
+                )
             }
-            val finishReason = response.candidates.firstOrNull()?.finishReason
-            if (finishReason == FinishReason.MAX_TOKENS) {
+            if (response.finishReason == "MAX_TOKENS") {
                 return Result.failure(
                     OutputLimitTruncatedException(
                         "Gemini translation response reached MAX_TOKENS limit for ${events.size} lines."
@@ -993,7 +957,7 @@ class TranslationAiService {
                 ?: return Result.failure(IllegalStateException("Translation model returned an empty response."))
 
             val root = try {
-                JSONObject(rawJson)
+                parseJsonObjectLenient(rawJson)
             } catch (je: JSONException) {
                 val trimmed = rawJson.trimEnd()
                 if (!trimmed.endsWith("}")) {
@@ -1072,7 +1036,7 @@ class TranslationAiService {
                 }
                 if (speakers.isNotEmpty()) {
                     appendLine("Session speaker roster:")
-                    speakers.forEachIndexed { idx, spk ->
+                    speakers.take(12).forEachIndexed { idx, spk ->
                         val slot = ('A' + idx).toString()
                         val voiceNote = spk.voicePitchHz?.let { " | typical voice pitch ~${it.roundToInt()}Hz" } ?: ""
                         val roleTag = if (spk.isRolePlaceholder) " [movie-credit role, upgrade if real name seen/spoken]" else ""
@@ -1083,7 +1047,7 @@ class TranslationAiService {
                 appendLine("- Use question/answer adjacency, vocative direct address (if speaker A's name is called, the speaker is usually B), tone shifts, and continued incomplete clauses.")
                 appendLine("- Fuse visual cues from the attached shot frames (screen left/right positions, expression, visible nameplates) with vocal pitch Hz, spectral brightness, and acoustic voiceClusterId consistency.")
                 appendLine("- Respect existing locked anchors if provided.")
-                appendLine("- If frames or dialogue reveal a real name or clearer movie-credit role (e.g. 'Hot Dog Vendor', 'Civilian Woman 1'), add it to speakerUpdates.")
+                appendLine("- If frames or dialogue reveal a real name or clearer movie-credit role, add it to speakerUpdates.")
                 appendLine()
                 appendLine("Dialogue sequence:")
                 events.forEachIndexed { index, evt ->
@@ -1091,22 +1055,35 @@ class TranslationAiService {
                 }
             }
 
-            val multimodalContent = content {
+            val multimodalParts = buildList {
                 shotKeyframes.forEach { (shotId, bmp) ->
-                    text("Keyframe for $shotId:")
-                    image(bmp)
+                    add(GeminiPart.Text("Keyframe for $shotId:"))
+                    add(GeminiPart.BitmapImage(bmp))
                 }
-                text(payload)
+                add(GeminiPart.Text(payload))
             }
 
-            val activeContextModel = if (preferLiteModel) liteContextAttributionModel else contextAttributionModel
-            val response = withTimeout(20_000L) {
-                activeContextModel.generateContent(multimodalContent)
+            val activeModelName = if (preferLiteModel) liteModelName else primaryModelName
+            val response = withTimeout(25_000L) {
+                geminiClient.generateContent(
+                    modelName = activeModelName,
+                    parts = multimodalParts,
+                    generationConfig = GeminiGenerationConfig(
+                        responseMimeType = "application/json",
+                        responseSchema = speakerContextSchema,
+                        temperature = 0.2f,
+                    ),
+                )
+            }
+            if (response.finishReason == "MAX_TOKENS") {
+                return Result.failure(
+                    OutputLimitTruncatedException("Gemini context speaker attribution hit MAX_TOKENS.")
+                )
             }
             val rawJson = response.text
                 ?: return Result.failure(IllegalStateException("Context attribution returned an empty response."))
 
-            val root = JSONObject(rawJson)
+            val root = parseJsonObjectLenient(rawJson)
             val updates = parseSpeakerUpdates(root)
             if (updates.isNotEmpty()) {
                 onDiscoveredSpeakerUpdates(updates)
@@ -1549,12 +1526,16 @@ class TranslationAiService {
                     val typeName = obj.jsonString("dialogueType", "SPOKEN")
                     val dialogueType = DialogueType.entries.firstOrNull { it.name == typeName } ?: DialogueType.SPOKEN
                     val rawNatural = obj.jsonString("naturalTranslation", "").trim()
-                    val natural = sanitizeParsedTranslation(
-                        sourceText = src,
-                        rawNaturalTranslation = rawNatural,
-                        sourceLanguage = sourceLanguage,
-                        targetLanguage = targetLanguage,
-                    )
+                    val natural = if (LanguageDetectionHelper.shouldSkipTranslation(src, targetLanguage)) {
+                        src
+                    } else {
+                        sanitizeParsedTranslation(
+                            sourceText = src,
+                            rawNaturalTranslation = rawNatural,
+                            sourceLanguage = sourceLanguage,
+                            targetLanguage = targetLanguage,
+                        )
+                    }
                     add(
                         AiTranscribedCue(
                             startMs = sMs,
@@ -1662,31 +1643,49 @@ class TranslationAiService {
             return false
         }
 
+        fun isAuthOrKeyError(error: Throwable?): Boolean {
+            var cur = error
+            var depth = 0
+            while (cur != null && depth < 5) {
+                if (cur is MissingApiKeyException || cur is InvalidApiKeyException) return true
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
+
         fun isQuotaOrCreditExhaustedError(error: Throwable?): Boolean {
-            if (error == null || isOutputLimitTruncatedError(error)) return false
+            if (error == null || isOutputLimitTruncatedError(error) || isAuthOrKeyError(error)) return false
+            var cur: Throwable? = error
+            var depth = 0
+            while (cur != null && depth < 5) {
+                if (cur is TransientRateLimitException) return false
+                if (cur is QuotaExhaustedException) return true
+                cur = cur.cause
+                depth++
+            }
             val combined = buildString {
-                var cur: Throwable? = error
-                var depth = 0
-                while (cur != null && depth < 5) {
-                    append(cur.javaClass.simpleName)
+                var c: Throwable? = error
+                var d = 0
+                while (c != null && d < 5) {
+                    append(c.javaClass.simpleName)
                     append(' ')
-                    append(cur.message.orEmpty())
+                    append(c.message.orEmpty())
                     append(' ')
-                    cur = cur.cause
-                    depth++
+                    c = c.cause
+                    d++
                 }
             }.lowercase()
             return combined.contains("prepayment credits") ||
                 combined.contains("credits are depleted") ||
                 combined.contains("resource_exhausted") ||
                 combined.contains("quota") ||
-                combined.contains("rate limit") ||
                 combined.contains("billing") ||
                 Regex("\\b429\\b").containsMatchIn(combined)
         }
 
         fun isAppCheckTransientError(error: Throwable?): Boolean {
-            if (error == null) return false
+            if (error == null || isAuthOrKeyError(error)) return false
             val msg = buildString {
                 var cur: Throwable? = error
                 var depth = 0
@@ -1699,8 +1698,7 @@ class TranslationAiService {
             return msg.contains("app check") ||
                 msg.contains("token is invalid") ||
                 msg.contains("attestation") ||
-                msg.contains("play integrity") ||
-                Regex("\\b403\\b").containsMatchIn(msg)
+                msg.contains("play integrity")
         }
 
         /**
@@ -1779,11 +1777,17 @@ class TranslationAiService {
             }
             if (tgtNorm.isNotBlank() && tgtNorm != "auto") {
                 val trScript = com.example.domain.pipeline.Scout2IndependentReviewer.detectDominantScriptLanguage(trimmedNat)
-                if (trScript.isNotBlank() && trScript != tgtNorm) {
+                val scriptCompatible = trScript.isBlank() ||
+                    trScript == tgtNorm ||
+                    (tgtNorm == "ja" && trScript == "zh") // Pure-Kanji Japanese (e.g., 大丈夫, 東京駅)
+                if (!scriptCompatible) {
                     return ""
                 }
                 val srcScript = com.example.domain.pipeline.Scout2IndependentReviewer.detectDominantScriptLanguage(trimmedSrc)
-                if (srcScript.isNotBlank() && srcScript != tgtNorm && trimmedNat.equals(trimmedSrc, ignoreCase = true)) {
+                val srcDifferentScript = srcScript.isNotBlank() &&
+                    srcScript != tgtNorm &&
+                    !(tgtNorm == "ja" && srcScript == "zh")
+                if (srcDifferentScript && trimmedNat.equals(trimmedSrc, ignoreCase = true)) {
                     return ""
                 }
             }

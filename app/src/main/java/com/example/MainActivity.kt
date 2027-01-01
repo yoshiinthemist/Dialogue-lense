@@ -7,7 +7,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
-import com.example.data.ai.configureAppCheck
 import com.example.ui.DialogueLensScreen
 import com.example.ui.state.DialogueLensViewModel
 import com.example.ui.theme.DialogueLensTheme
@@ -18,9 +17,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         volumeControlStream = AudioManager.STREAM_MUSIC
-
-        // Configure Firebase App Check with launch intent before rendering UI or creating ViewModels
-        configureAppCheck(this, intent)
 
         enableEdgeToEdge()
         setContent {

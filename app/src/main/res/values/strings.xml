@@ -43,13 +43,13 @@
     <string name="diagnostics_copied_banner">Diagnostics copied — paste anywhere.</string>
     <string name="diagnostics_no_artifact">No verified WAV audio slice captured yet. Start playback unmuted and tap Capture Audio.</string>
 
-    <string name="privacy_cloud_translation_bullet">• Cloud Translation: Subtitle dialogue lines use Firebase AI Logic (Gemini) by default. If Gemini quota is exhausted and you explicitly opt in below, only unfinished subtitle text chunks are sent through your authenticated backend to OpenAI up to your USD cap.</string>
-    <string name="openai_fallback_section_title">OpenAI Subtitle Fallback (Optional)</string>
-    <string name="openai_fallback_toggle_label">Use OpenAI backend if Gemini quota runs out</string>
-    <string name="openai_fallback_toggle_hint">Off by default. Applies strictly to unfinished subtitle text translation—never video/audio ASR or speaker vision.</string>
-    <string name="openai_fallback_backend_url_label">Authenticated Backend URL</string>
+    <string name="privacy_cloud_translation_bullet">• Cloud Translation: Dialogue audio and subtitle lines are sent directly to the Gemini Developer API and/or OpenAI Platform API using the encrypted API keys you configure in Settings, bounded by your spending cap.</string>
+    <string name="openai_fallback_section_title">OpenAI Spending Cap &amp; Optional Backend</string>
+    <string name="openai_fallback_toggle_label">Allow OpenAI fallback when Gemini quota runs out</string>
+    <string name="openai_fallback_toggle_hint">Off by default until you add an OpenAI key or backend URL. Strictly bounded by your USD spending cap.</string>
+    <string name="openai_fallback_backend_url_label">Optional Authenticated Backend URL</string>
     <string name="openai_fallback_backend_url_placeholder">https://your-dialoguelens-server.example.com</string>
-    <string name="openai_fallback_backend_url_helper">Leave blank to use OPENAI_API_KEY from AI Studio Secrets, or enter an optional authenticated https:// backend URL.</string>
+    <string name="openai_fallback_backend_url_helper">Leave blank to use your encrypted on-device OpenAI API key, or enter an optional https:// backend URL.</string>
     <string name="openai_fallback_cap_label">Backend Spending Cap (USD)</string>
     <string name="openai_fallback_cap_apply">Set Cap</string>
     <string name="openai_fallback_check_status">Check Backend Status</string>

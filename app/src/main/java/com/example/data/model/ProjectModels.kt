@@ -79,8 +79,8 @@ enum class ProcessingQualityMode(val label: String, val sampleIntervalMs: Long) 
 }
 
 enum class QuotaSaverMode(val label: String, val subtitle: String) {
-    PRO_ACCURACY("Best Model", "Gemini 3.8 Flash first; Lite & Free CC if credits dry"),
-    QUOTA_SAVER("Lite First", "Flash-Lite + cache first; Free CC if credits dry"),
+    PRO_ACCURACY("Best Model", "Gemini 2.5 Flash first; Flash-Lite & OpenAI fallback if needed"),
+    QUOTA_SAVER("Lite First", "Gemini 2.5 Flash-Lite + cache first; fallback if needed"),
     ZERO_CLOUD("Free CC Only", "100% free CC, SRT & offline ML Kit"),
 }
 
@@ -403,7 +403,7 @@ data class HealBeacon(
 
 @JsonClass(generateAdapter = true)
 data class BalloonStyleSettings(
-    val visualStyle: BubbleVisualStyle = BubbleVisualStyle.CINEMA_SUBTLE,
+    val visualStyle: BubbleVisualStyle = BubbleVisualStyle.MANGA_INK,
     val fontScale: Float = 1.0f,
     val balloonOpacity: Float = 0.86f,
     val highContrastMode: Boolean = false,

@@ -322,4 +322,114 @@ class PlaybackAudioCaptureTest {
         assertEquals(PlaybackReadinessState.PAUSED_BY_USER, pauseSnap.state)
         assertEquals(UserPlaybackIntent.PAUSE, pauseSnap.userIntent)
     }
+
+    @Test
+    fun defaultCaptureConfigUsesAllMediaUsageAndSixSecondSlices() {
+        val defaultState = com.example.domain.audio.PlaybackCaptureState()
+        assertEquals(CaptureUidFilterMode.ALL_MEDIA_USAGE, defaultState.uidFilterMode)
+        assertEquals(6, defaultState.sliceDurationSec)
+
+        val defaultAssembler = CaptureSliceAssembler()
+        assertEquals(CaptureUidFilterMode.ALL_MEDIA_USAGE, defaultAssembler.uidFilterMode)
+        assertEquals(6_000L, defaultAssembler.sliceDurationMs)
+    }
+
+    @Test
+    fun webStreamAudioClockFallback_emitsSliceWhenCrossOriginIframeHidesPlaybackState() {
+        val fallback = com.example.domain.audio.WebStreamAudioClockFallback()
+        val assembler = CaptureSliceAssembler(sliceDurationMs = 6_000L, overlapDurationMs = 1_000L)
+        val audible100ms = generateSinePcm16Mono(durationMs = 100, amplitude = 0.25)
+        val (rms, peak) = CaptureSliceAssembler.computePcmRmsAndPeak(audible100ms)
+        val webVideoId = "playback:owner:WEB_STREAM:1:0:0:4:proj"
+
+        // Parent WebView hook cannot see inside cross-origin iframe -> reports isPlaying=false at 0ms.
+        val hiddenIframeClock = PlaybackClockObservation(
+            videoId = webVideoId,
+            mediaPositionMs = 0L,
+            isPlaying = false,
+            isMuted = false,
+            isAdPlaying = false,
+            observedAtWallMs = 10_000L,
+        )
+
+        var emitted: SliceAssemblyEvent.Emitted? = null
+        var wallMs = 10_000L
+        repeat(62) {
+            val effectiveClock = fallback.resolveEffectiveClock(
+                observedClock = hiddenIframeClock,
+                rms = rms,
+                peak = peak,
+                nowWallMs = wallMs,
+                explicitUserPause = false,
+            )
+            assertTrue("Fallback should activate for audible WEB_STREAM", fallback.isFallbackActive)
+            assertTrue(effectiveClock.isPlaying)
+            val evt = assembler.ingestPcmFrame(
+                pcmBytes = audible100ms,
+                clock = effectiveClock,
+                nowWallMs = wallMs,
+            )
+            if (evt is SliceAssemblyEvent.Emitted) emitted = evt
+            wallMs += 100L
+        }
+
+        assertNotNull("Audible cross-origin web stream must emit a WAV slice", emitted)
+        assertEquals(webVideoId, emitted!!.slice.artifact.videoId)
+        assertEquals(6_000L, emitted!!.slice.artifact.durationMs)
+
+        // Explicit user pause must immediately disable fallback synthesis.
+        val pausedClock = fallback.resolveEffectiveClock(
+            observedClock = hiddenIframeClock,
+            rms = rms,
+            peak = peak,
+            nowWallMs = wallMs,
+            explicitUserPause = true,
+        )
+        assertFalse(fallback.isFallbackActive)
+        assertFalse(pausedClock.isPlaying)
+
+        // Non-WEB_STREAM (YouTube) must never activate fallback.
+        val ytClock = hiddenIframeClock.copy(videoId = "playback:owner:YOUTUBE_COMPLIANT:1:0:0:4:proj")
+        val resolvedYt = fallback.resolveEffectiveClock(
+            observedClock = ytClock,
+            rms = rms,
+            peak = peak,
+            nowWallMs = wallMs + 100L,
+            explicitUserPause = false,
+        )
+        assertFalse(fallback.isFallbackActive)
+        assertFalse(resolvedYt.isPlaying)
+    }
+
+    @Test
+    fun liveCapturedCaptionQueue_projectsPastTimestampedCuesImmediatelyAtLivePlaybackTime() {
+        val queue = com.example.domain.audio.LiveCapturedCaptionQueue()
+        val pastEvent = com.example.data.model.DialogueEvent(
+            id = "live_1",
+            startTimeMs = 1_000L,
+            endTimeMs = 4_500L,
+            sourceText = "大丈夫か？",
+            translatedText = "Are you okay?",
+            speakerId = "spk_a",
+            speakerConfidence = 0.8f,
+            faceTrackId = null,
+            faceConfidence = 0f,
+            shotId = "shot_1",
+        )
+
+        // Slice finishes at wall=20_000ms while video playback is already at 9_500ms (past 4_500ms).
+        queue.enqueue(listOf(pastEvent), nowWallMs = 20_000L)
+
+        val projectedNow = queue.activeProjectedEvents(nowWallMs = 20_500L, anchorMediaMs = 9_500L)
+        assertEquals(1, projectedNow.size)
+        assertEquals("Are you okay?", projectedNow.first().translatedText)
+        assertTrue(
+            "Projected live cue must span live anchorMediaMs=9_500ms",
+            9_500L in projectedNow.first().startTimeMs..projectedNow.first().endTimeMs,
+        )
+
+        // Expires cleanly after its reading window (~3.2s for a short line).
+        val afterExpiry = queue.activeProjectedEvents(nowWallMs = 25_000L, anchorMediaMs = 14_000L)
+        assertTrue(afterExpiry.isEmpty())
+    }
 }

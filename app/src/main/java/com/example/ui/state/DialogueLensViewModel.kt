@@ -99,6 +99,7 @@ import com.example.domain.attribution.SpeakerAttributionEngine
 import com.example.domain.audio.CaptureUidFilterMode
 import com.example.domain.audio.CapturedAudioArtifact
 import com.example.domain.audio.CapturedAudioSlice
+import com.example.domain.audio.LiveCapturedCaptionQueue
 import com.example.domain.audio.MediaProjectionCaptureService
 import com.example.domain.audio.PlaybackAudioCaptureCoordinator
 import com.example.domain.audio.PlaybackCaptureState
@@ -149,9 +150,18 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     private val layoutEngine = BalloonLayoutEngine()
     private val contextEngine = HierarchicalContextEngine()
     private val autoSelfHealDetector = AutoSelfHealDetector()
-    private val translationAiService = TranslationAiService()
+    private val apiKeyVault = com.example.data.ai.ApiKeyVault(
+        context = appContext,
+        buildConfigGeminiKey = { BuildConfig.GEMINI_API_KEY },
+        buildConfigOpenAiKey = { BuildConfig.OPENAI_API_KEY },
+    )
+    private val translationAiService = TranslationAiService(
+        geminiClient = com.example.data.ai.GeminiRestClient(
+            apiKeyProvider = { apiKeyVault.getEffectiveGeminiApiKey() },
+        ),
+    )
     private val openAiFallbackClient = OpenAiFallbackBackendClient(
-        secretsApiKeyProvider = { BuildConfig.OPENAI_API_KEY },
+        secretsApiKeyProvider = { apiKeyVault.getEffectiveOpenAiApiKey() },
     )
     private val subtitleFallbackOrchestrator = SubtitleFallbackOrchestrator(openAiFallbackClient)
     private val scoutHeartbeatService = ScoutHeartbeatService(
@@ -196,6 +206,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     private var tickerJob: Job? = null
     private var analysisJob: Job? = null
     private var introJob: Job? = null
+    private var backgroundPrepTrackerJob: Job? = null
     private var lookaheadJob: Job? = null
     private var aiTranslationJob: Job? = null
     private var speakerAnalysisJob: Job? = null
@@ -253,6 +264,9 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     private var playbackCaptureNavigationGeneration = 0L
     private var pendingPlaybackCaptureConsentTarget: PlaybackCaptureTarget? = null
     private var lastViewerCaptureClock: PlaybackClockObservation? = null
+    internal val liveCapturedCaptionQueue = LiveCapturedCaptionQueue()
+    internal val flightRecorder = com.example.domain.diagnostics.SessionFlightRecorder()
+    private var lastLiveQueueTickWallMs: Long = 0L
 
     internal fun configureRollingBoundaryPolicyForTest(policy: RollingBoundaryPolicy) {
         sentinelCoordinator.configurePolicy(policy)
@@ -411,7 +425,9 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         lastViewerCaptureClock = null
         processedCaptureArtifactIds.clear()
         recentCapturedContextLines.clear()
+        liveCapturedCaptionQueue.clear()
         readinessController.setLiveCaptureMode(false)
+        PlaybackAudioCaptureCoordinator.setExplicitUserPause(false)
         PlaybackAudioCaptureCoordinator.updatePlaybackClock(
             PlaybackClockObservation("", 0L, isPlaying = false, isMuted = false, isAdPlaying = false),
         )
@@ -1079,6 +1095,16 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 readinessController.setLiveCaptureMode(
                     captureState.isCaptureActive && captureState.activeVideoId == currentCaptureId,
                 )
+                flightRecorder.recordCaptureTelemetry(
+                    status = captureState.status,
+                    statusMessage = captureState.statusMessage,
+                    rms = captureState.liveRmsLevel,
+                    peak = captureState.livePeakLevel,
+                    verifiedSlices = captureState.verifiedSliceCount,
+                    silentDrops = captureState.discardedSilentCount,
+                    discontinuities = captureState.discardedDiscontinuityCount,
+                    mediaTimeMs = _uiState.value.currentTimeMs,
+                )
                 _uiState.update { cur ->
                     val isYt = cur.project.videoSource.kind == VideoSourceKind.YOUTUBE_COMPLIANT
                     val updatedYtCaps = if (!isYt) {
@@ -1121,7 +1147,97 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             }
         }
 
+        viewModelScope.launch {
+            apiKeyVault.snapshot.collect { snap ->
+                _uiState.update { cur ->
+                    cur.copy(
+                        apiKeySnapshot = snap,
+                        openAiBackendConfigured = cur.openAiBackendConfigured || snap.hasOpenAiKey,
+                    )
+                }
+            }
+        }
+
         startPlaybackTicker()
+    }
+
+    fun saveGeminiApiKey(rawKey: String) {
+        apiKeyVault.setGeminiApiKey(rawKey)
+        quotaCircuitBreakerTripped = false
+        downgradedToLiteForStream = false
+        val snap = apiKeyVault.snapshot.value
+        _uiState.update {
+            it.copy(
+                apiKeySnapshot = snap,
+                geminiConnectionStatus = if (snap.hasGeminiKey) "Key saved (${snap.geminiKeyMask}). Tap Test to verify." else "Gemini key cleared.",
+                statusBanner = if (snap.hasGeminiKey) "Gemini API key saved securely on device." else "Gemini API key removed.",
+            )
+        }
+    }
+
+    fun saveOpenAiApiKey(rawKey: String) {
+        apiKeyVault.setOpenAiApiKey(rawKey)
+        val snap = apiKeyVault.snapshot.value
+        if (snap.hasOpenAiKey) {
+            viewModelScope.launch {
+                val cur = _uiState.value
+                projectStore.saveOpenAiFallbackPreferences(
+                    enabled = true,
+                    backendUrl = cur.openAiBackendUrl,
+                    spendingCapUsd = cur.openAiSpendingCapUsd,
+                    explicitOverride = true,
+                    allowSecretWithoutUrl = true,
+                )
+            }
+        }
+        _uiState.update {
+            it.copy(
+                apiKeySnapshot = snap,
+                openAiBackendConfigured = snap.hasOpenAiKey || it.openAiBackendUrl.isNotBlank(),
+                openAiFallbackEnabled = if (snap.hasOpenAiKey) true else it.openAiFallbackEnabled,
+                openAiFallbackStatusMessage = if (snap.hasOpenAiKey) {
+                    "OpenAI API key saved (${snap.openAiKeyMask}) — ready with $${String.format(java.util.Locale.US, "%.2f", it.openAiSpendingCapUsd)} cap."
+                } else {
+                    "OpenAI API key cleared."
+                },
+                statusBanner = if (snap.hasOpenAiKey) "OpenAI API key saved securely on device." else "OpenAI API key removed.",
+            )
+        }
+    }
+
+    fun setPrimaryAiProvider(provider: com.example.data.ai.PrimaryAiProvider) {
+        apiKeyVault.setPrimaryProvider(provider)
+        quotaCircuitBreakerTripped = false
+        _uiState.update {
+            it.copy(
+                apiKeySnapshot = apiKeyVault.snapshot.value,
+                statusBanner = "Primary AI provider: ${provider.label}",
+            )
+        }
+    }
+
+    fun testGeminiConnection() {
+        if (_uiState.value.isTestingGeminiConnection) return
+        _uiState.update {
+            it.copy(
+                isTestingGeminiConnection = true,
+                geminiConnectionStatus = "Testing Gemini API connection...",
+            )
+        }
+        viewModelScope.launch {
+            val res = translationAiService.testConnection()
+            _uiState.update { cur ->
+                val msg = res.fold(
+                    onSuccess = { it },
+                    onFailure = { err -> err.message ?: "Gemini connection failed." },
+                )
+                cur.copy(
+                    isTestingGeminiConnection = false,
+                    geminiConnectionStatus = msg,
+                    statusBanner = msg,
+                )
+            }
+        }
     }
 
     fun setQuotaSaverMode(mode: QuotaSaverMode) {
@@ -1133,7 +1249,11 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 _uiState.value.scoutHeartbeat.status == ScoutHeartbeatStatus.IDLE
             ) {
                 scoutHeartbeatService.resetForNewStream(
-                    if (mode == QuotaSaverMode.PRO_ACCURACY) "gemini-3.8-flash" else "gemini-3.5-flash-lite"
+                    if (mode == QuotaSaverMode.PRO_ACCURACY) {
+                        com.example.data.ai.AiModelConfig.GEMINI_PRIMARY_MODEL
+                    } else {
+                        com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL
+                    }
                 )
             }
         } else {
@@ -1447,6 +1567,20 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                             )
                             if (kotlin.math.abs(sampled - state.currentTimeMs) >= 14L) {
                                 updateTimeAndLayout(sampled)
+                            } else if (liveCapturedCaptionQueue.hasActiveOrPending()) {
+                                val nowWall = System.currentTimeMillis()
+                                if (nowWall - lastLiveQueueTickWallMs >= 120L) {
+                                    lastLiveQueueTickWallMs = nowWall
+                                    recomputeBalloons()
+                                }
+                            }
+                        } else if (liveCapturedCaptionQueue.hasActiveOrPending()) {
+                            // Cross-origin embedded streams may not advance the parent DOM clock;
+                            // keep advancing and expiring live-captured manga bubbles smoothly.
+                            val nowWall = System.currentTimeMillis()
+                            if (nowWall - lastLiveQueueTickWallMs >= 120L) {
+                                lastLiveQueueTickWallMs = nowWall
+                                recomputeBalloons()
                             }
                         }
                     }
@@ -2021,7 +2155,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         displayMode: CaptionDisplayMode = _uiState.value.displayMode,
     ): Pair<List<PlacedBalloon>, VideoChapter?> {
         val ctx = contextEngine.onPlaybackPosition(project, timeMs)
-        val balloons = layoutEngine.computeLayout(
+        var balloons = layoutEngine.computeLayout(
             project = project,
             currentMs = timeMs,
             styleSettings = styleSettings,
@@ -2034,6 +2168,28 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             fixedZoneTaillessMode = displayMode == CaptionDisplayMode.FIXED_ZONES,
             detectorFrameId = lastDetectorFrameId,
         )
+        if (balloons.isEmpty() && PlaybackCaptureTarget.supports(project.videoSource.kind)) {
+            val liveProjected = liveCapturedCaptionQueue.activeProjectedEvents(
+                anchorMediaMs = timeMs,
+            )
+            if (liveProjected.isNotEmpty()) {
+                val projectedProject = project.copy(dialogueEvents = liveProjected)
+                balloons = layoutEngine.computeLayout(
+                    project = projectedProject,
+                    currentMs = timeMs,
+                    styleSettings = styleSettings,
+                    liveFaces = liveFaces,
+                    sceneEpoch = ctx.sceneMemory.sceneEpoch,
+                    hasLiveVisionSignal = ctx.sceneMemory.hasLiveVisionSignal,
+                    liveFrameObservedEmpty = ctx.sceneMemory.liveFrameObservedEmpty,
+                    activeChapterId = ctx.chapterMemory.activeChapter?.id,
+                    measuredNormalizedSizes = measuredBubbleSizes,
+                    fixedZoneTaillessMode = displayMode == CaptionDisplayMode.FIXED_ZONES,
+                    detectorFrameId = lastDetectorFrameId,
+                )
+            }
+        }
+        flightRecorder.recordPlacedBalloonsObserved(balloons.size, timeMs)
         return balloons to ctx.chapterMemory.activeChapter
     }
 
@@ -2579,10 +2735,18 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             return
         }
         val nextPlaying = !state.isPlaying
+        flightRecorder.recordUserTap(
+            action = if (nextPlaying) "play_tapped" else "pause_tapped",
+            detail = "source=${state.project.videoSource.kind.name}",
+            mediaTimeMs = state.currentTimeMs,
+        )
         if (nextPlaying) {
             lastExplicitUserPauseAtMs = 0L
+            PlaybackAudioCaptureCoordinator.setExplicitUserPause(false)
         } else {
             lastExplicitUserPauseAtMs = System.currentTimeMillis()
+            PlaybackAudioCaptureCoordinator.setExplicitUserPause(true)
+            liveCapturedCaptionQueue.clear()
         }
         val nextReadiness = if (nextPlaying) {
             executePendingAutoResumeIfNeeded(
@@ -2642,6 +2806,8 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     fun pausePlayback() {
         lastStreamPlayDispatchedAtMs = 0L
         lastExplicitUserPauseAtMs = System.currentTimeMillis()
+        PlaybackAudioCaptureCoordinator.setExplicitUserPause(true)
+        liveCapturedCaptionQueue.clear()
         val cur = _uiState.value
         val kind = cur.project.videoSource.kind
         val pausedSnap = readinessController.onUserPauseRequested(cur.currentTimeMs)
@@ -2670,6 +2836,107 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     /**
+     * Hard-stops everything in the active session (playback, Scout, live MediaProjection audio
+     * capture, background AI jobs, and live caption queue) and immediately produces a complete
+     * diagnostic report for the user to inspect, copy, or share.
+     */
+    fun stopSessionAndGenerateDiagnosticReport() {
+        val preStopState = _uiState.value
+        flightRecorder.recordUserTap(
+            action = "stop_and_diagnose_tapped",
+            detail = "wasPlaying=${preStopState.isPlaying} captureActive=${preStopState.playbackCaptureState.isCaptureActive}",
+            mediaTimeMs = preStopState.currentTimeMs,
+        )
+
+        // 1. Cut all background jobs and prep tasks cleanly.
+        introJob?.cancel()
+        analysisJob?.cancel()
+        lookaheadJob?.cancel()
+        aiTranslationJob?.cancel()
+        speakerAnalysisJob?.cancel()
+        castDiscoveryJob?.cancel()
+        youtubeTranscriptJob?.cancel()
+        changeoverPreListenJob?.cancel()
+        backgroundPrepTrackerJob?.cancel()
+        runCatching { com.example.domain.background.BackgroundPrepService.stop(appContext) }
+
+        // 2. Capture the pre-stop snapshot before clearing capture state so report shows exact RMS/status.
+        val existingSnapshot = formatPartialPlaybackDiagnosticsReport(
+            state = preStopState,
+            liveStabilitySnapshot = layoutEngine.stabilityDiagnostics.snapshot(),
+            appCheckSummary = AppCheckDiagnostics.summaryLine(),
+        )
+        val report = flightRecorder.buildStopReport(
+            state = preStopState,
+            existingSnapshotText = existingSnapshot,
+        )
+
+        // 3. Stop MediaProjection audio capture & clear live caption projection queue.
+        pendingPlaybackCaptureConsentTarget = null
+        liveCapturedCaptionQueue.clear()
+        readinessController.setLiveCaptureMode(false)
+        PlaybackAudioCaptureCoordinator.setExplicitUserPause(true)
+        if (PlaybackAudioCaptureCoordinator.state.value.isCaptureActive) {
+            PlaybackAudioCaptureCoordinator.requestStop(appContext)
+        }
+
+        // 4. Pause/stop playback & Scout instances and exit fullscreen so report sheet is visible.
+        lastStreamPlayDispatchedAtMs = 0L
+        lastExplicitUserPauseAtMs = System.currentTimeMillis()
+        val kind = preStopState.project.videoSource.kind
+        val pausedSnap = readinessController.onUserPauseRequested(preStopState.currentTimeMs)
+        sentinelCoordinator.onViewerPauseChanged(
+            paused = true,
+            acknowledgedPositionMs = preStopState.currentTimeMs,
+            durationMs = preStopState.project.videoSource.durationMs,
+        )
+        if (kind == VideoSourceKind.LOCAL_MP4) {
+            exoPlayer.pause()
+        }
+        val stopViewerSeq = if (kind == VideoSourceKind.YOUTUBE_COMPLIANT || kind == VideoSourceKind.WEB_STREAM) {
+            ++nextStreamCommandSeq
+        } else {
+            null
+        }
+        val stopScoutSeq = if (kind == VideoSourceKind.YOUTUBE_COMPLIANT || kind == VideoSourceKind.WEB_STREAM) {
+            ++nextScoutCommandSeq
+        } else {
+            null
+        }
+        _uiState.update { state ->
+            state.copy(
+                isPlaying = false,
+                isFullscreenTheater = false,
+                isCinemaIntroActive = false,
+                introRemainingMs = 0L,
+                isScoutCatchUpBuffering = false,
+                isTranslatingAi = false,
+                showAudioCaptureConsentSheet = false,
+                showScoutBrowserModal = false,
+                streamPlayRequest = stopViewerSeq?.let { it to false } ?: state.streamPlayRequest,
+                scoutPlayRequest = stopScoutSeq?.let { it to false } ?: state.scoutPlayRequest,
+                readinessSnapshot = pausedSnap,
+                sentinelSnapshot = sentinelCoordinator.inspectorSnapshot(),
+                backgroundPrep = state.backgroundPrep.copy(isPreparing = false, isMinimizedToBackground = false),
+                activeDiagnosticReport = report,
+                statusBanner = "Session stopped — diagnostic report ready to copy or share.",
+            )
+        }
+    }
+
+    fun dismissDiagnosticReportSheet() {
+        _uiState.update { it.copy(activeDiagnosticReport = null) }
+    }
+
+    fun onWebStreamPlaybackDiagnostic(isScout: Boolean, code: String) {
+        flightRecorder.recordWebPlaybackDiagnostic(
+            isScout = isScout,
+            code = code,
+            mediaTimeMs = _uiState.value.currentTimeMs,
+        )
+    }
+
+    /**
      * Scrubber drag preview start: freezes the rolling 3-minute boundary at the last acknowledged
      * playback position so preview dragging NEVER moves the boundary or dispatches analysis.
      */
@@ -2689,6 +2956,8 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun seekTo(timeMs: Long) {
+        flightRecorder.recordUserTap("seek_to", "target=${timeMs}ms", mediaTimeMs = _uiState.value.currentTimeMs)
+        liveCapturedCaptionQueue.clear()
         val cur = _uiState.value
         val duration = cur.project.videoSource.durationMs.coerceAtLeast(1000L)
         val clamped = timeMs.coerceIn(0L, duration)
@@ -3026,6 +3295,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun openAudioCaptureConsentSheet() {
+        flightRecorder.recordUserTap("capture_consent_opened", "speed=${_uiState.value.playbackSpeed}x", _uiState.value.currentTimeMs)
         if (!PlaybackCaptureTarget.supportsSpeed(_uiState.value.playbackSpeed)) {
             _uiState.update { it.copy(statusBanner = "Set playback speed to 1× before starting audio capture") }
             return
@@ -3035,17 +3305,25 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun dismissAudioCaptureConsentSheet() {
+        flightRecorder.recordUserTap("capture_consent_dismissed", "", _uiState.value.currentTimeMs)
         pendingPlaybackCaptureConsentTarget = null
         _uiState.update { it.copy(showAudioCaptureConsentSheet = false) }
     }
 
     fun confirmAudioCaptureConsent(): Boolean {
+        flightRecorder.recordUserTap("capture_consent_confirmed", "", _uiState.value.currentTimeMs)
         _uiState.update { it.copy(showAudioCaptureConsentSheet = false) }
         return pendingPlaybackCaptureConsentTarget != null &&
             pendingPlaybackCaptureConsentTarget == currentPlaybackCaptureTarget()
     }
 
     fun onAudioCapturePermissionDenied(reason: String) {
+        flightRecorder.recordEvent(
+            com.example.domain.diagnostics.FlightCategory.AUDIO_CAPTURE,
+            "capture_permission_denied",
+            reason,
+            _uiState.value.currentTimeMs,
+        )
         pendingPlaybackCaptureConsentTarget = null
         _uiState.update {
             it.copy(
@@ -3057,6 +3335,12 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun onMediaProjectionConsentResult(resultCode: Int, resultData: android.content.Intent?) {
+        flightRecorder.recordEvent(
+            com.example.domain.diagnostics.FlightCategory.AUDIO_CAPTURE,
+            "mediaprojection_result",
+            "resultCode=$resultCode hasData=${resultData != null}",
+            _uiState.value.currentTimeMs,
+        )
         _uiState.update { it.copy(showAudioCaptureConsentSheet = false) }
         val target = currentPlaybackCaptureTarget()
         val consentTarget = pendingPlaybackCaptureConsentTarget
@@ -3080,6 +3364,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             return
         }
         val cur = _uiState.value
+        PlaybackAudioCaptureCoordinator.setExplicitUserPause(false)
         refreshPlaybackCaptureClock()
         try {
             MediaProjectionCaptureService.startCapture(appContext, resultCode, resultData, target.mediaId)
@@ -3090,19 +3375,25 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             return
         }
         // The engine's STARTING/LISTENING telemetry enables live mode only after native startup.
+        val hasAnyAiKey = translationAiService.hasConfiguredGeminiKey() || canUseOpenAiAudioFallback()
         _uiState.update {
             it.copy(
-                statusBanner = if (cur.isMuted) {
-                    "Starting audio capture — unmute the video player to capture spoken dialogue"
-                } else {
-                    "Starting in-app playback audio capture (1× live)"
+                statusBanner = when {
+                    !hasAnyAiKey && cur.quotaSaverMode != QuotaSaverMode.ZERO_CLOUD ->
+                        "Listening to audio — add a Gemini or OpenAI API key in AI Keys to translate into manga bubbles"
+                    cur.isMuted ->
+                        "Starting audio capture — unmute the video player to capture spoken dialogue"
+                    else ->
+                        "Live audio capture started — manga bubbles will appear as speech is translated"
                 },
             )
         }
     }
 
     fun stopAudioPlaybackCapture() {
+        flightRecorder.recordUserTap("capture_stop_tapped", "", _uiState.value.currentTimeMs)
         pendingPlaybackCaptureConsentTarget = null
+        liveCapturedCaptionQueue.clear()
         readinessController.setLiveCaptureMode(false)
         PlaybackAudioCaptureCoordinator.requestStop(appContext)
         _uiState.update { it.copy(statusBanner = "Playback audio capture stopped") }
@@ -3113,10 +3404,12 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             _uiState.update { it.copy(statusBanner = "Stop Capture before changing the audio source filter") }
             return
         }
+        flightRecorder.recordUserTap("capture_uid_mode_changed", mode.name, _uiState.value.currentTimeMs)
         PlaybackAudioCaptureCoordinator.setUidFilterMode(mode)
     }
 
     fun setAudioCaptureSliceDurationSec(seconds: Int) {
+        flightRecorder.recordUserTap("capture_slice_sec_changed", "${seconds}s", _uiState.value.currentTimeMs)
         PlaybackAudioCaptureCoordinator.setSliceDurationSec(seconds)
     }
 
@@ -3127,11 +3420,17 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     fun buildAudioCaptureProofJson(): String = PlaybackAudioCaptureCoordinator.buildProofReportJson()
 
-    fun buildShareableDiagnosticsReport(): String = formatPartialPlaybackDiagnosticsReport(
-        state = _uiState.value,
-        liveStabilitySnapshot = layoutEngine.stabilityDiagnostics.snapshot(),
-        appCheckSummary = AppCheckDiagnostics.summaryLine(),
-    )
+    fun buildShareableDiagnosticsReport(): String {
+        val base = formatPartialPlaybackDiagnosticsReport(
+            state = _uiState.value,
+            liveStabilitySnapshot = layoutEngine.stabilityDiagnostics.snapshot(),
+            appCheckSummary = AppCheckDiagnostics.summaryLine(),
+        )
+        return flightRecorder.buildStopReport(
+            state = _uiState.value,
+            existingSnapshotText = base,
+        ).fullReportText
+    }
 
     fun notifyDiagnosticsCopied() {
         _uiState.update { it.copy(statusBanner = "Diagnostics copied — paste anywhere.") }
@@ -3145,8 +3444,12 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     private fun canUseOpenAiAudioFallback(): Boolean {
         val st = _uiState.value
+        val providerPref = apiKeyVault.getPrimaryProvider()
+        val openAiAllowed = st.openAiFallbackEnabled ||
+            providerPref == com.example.data.ai.PrimaryAiProvider.OPENAI_PRIMARY
         return st.quotaSaverMode != QuotaSaverMode.ZERO_CLOUD &&
-            st.openAiFallbackEnabled &&
+            providerPref != com.example.data.ai.PrimaryAiProvider.GEMINI_ONLY &&
+            openAiAllowed &&
             !st.openAiCapReached &&
             openAiFallbackClient.hasUsableSecretsKey()
     }
@@ -3169,12 +3472,21 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 modelLabel = "none",
             )
         }
-        val fallbackModel = if (preferLiteModel) "gemini-3.5-flash-lite" else "gemini-3.8-flash"
+        val providerPref = apiKeyVault.getPrimaryProvider()
+        val fallbackModel = if (preferLiteModel) {
+            com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL
+        } else {
+            com.example.data.ai.AiModelConfig.GEMINI_PRIMARY_MODEL
+        }
         var lastGeminiError: Throwable? = null
         var emptyResult: AiAudioTranscriptionResult? = null
         var modelUsed = fallbackModel
 
-        if (!quotaCircuitBreakerTripped) {
+        val shouldTryGeminiFirst = providerPref != com.example.data.ai.PrimaryAiProvider.OPENAI_PRIMARY &&
+            !quotaCircuitBreakerTripped &&
+            translationAiService.hasConfiguredGeminiKey()
+
+        if (shouldTryGeminiFirst) {
             val geminiRes = translationAiService.transcribeAndTranslateAudioDetailed(
                 wavBytes = audioBytes,
                 chunkStartMs = chunkStartMs,
@@ -3185,6 +3497,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 preferLiteModel = preferLiteModel,
                 chunkDurationMs = chunkDurationMs,
                 priorContextLines = priorContextLines,
+                knownSpeakers = project.speakers,
             )
             if (geminiRes.isSuccess) {
                 val detailed = geminiRes.getOrThrow()
@@ -3195,7 +3508,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 ) {
                     return AudioSliceAsrAttempt(
                         result = Result.success(detailed),
-                        providerLabel = "Firebase AI Logic",
+                        providerLabel = "Gemini Direct API",
                         modelLabel = modelUsed,
                     )
                 }
@@ -3206,10 +3519,21 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                     quotaCircuitBreakerTripped = true
                 }
             }
+        } else if (providerPref == com.example.data.ai.PrimaryAiProvider.GEMINI_ONLY &&
+            !translationAiService.hasConfiguredGeminiKey()
+        ) {
+            lastGeminiError = com.example.data.ai.MissingApiKeyException(
+                "Add your Gemini API key in Settings → AI Providers to transcribe live audio."
+            )
         }
 
         if (canUseOpenAiAudioFallback()) {
             val policy = currentFallbackPolicy()
+            val openAiProviderLabel = if (providerPref == com.example.data.ai.PrimaryAiProvider.OPENAI_PRIMARY) {
+                "OpenAI Direct API"
+            } else {
+                "OpenAI Fallback"
+            }
             when (
                 val openAiOutcome = openAiFallbackClient.transcribeAudioChunk(
                     audioBytes = audioBytes,
@@ -3241,15 +3565,15 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                         },
                         noSpeechConfirmed = openAiOutcome.cues.isEmpty(),
                         diagnosticNote = if (openAiOutcome.usedTranslation) {
-                            "OpenAI Whisper + GPT fallback"
+                            "OpenAI Whisper + GPT localization"
                         } else {
-                            "OpenAI Whisper fallback"
+                            "OpenAI Whisper transcription"
                         },
                         modelUsed = openAiOutcome.model,
                     )
                     return AudioSliceAsrAttempt(
                         result = Result.success(detailed),
-                        providerLabel = "OpenAI Fallback",
+                        providerLabel = openAiProviderLabel,
                         modelLabel = openAiOutcome.model,
                     )
                 }
@@ -3265,7 +3589,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                     }
                     return AudioSliceAsrAttempt(
                         result = Result.failure(IllegalStateException(openAiOutcome.reason)),
-                        providerLabel = "OpenAI Fallback",
+                        providerLabel = openAiProviderLabel,
                         modelLabel = OpenAiFallbackBackendClient.DEFAULT_OPENAI_TRANSCRIPTION_MODEL,
                     )
                 }
@@ -3274,11 +3598,10 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                     val reason = when (openAiOutcome) {
                         is OpenAiAudioTranscriptionOutcome.Unauthorized -> openAiOutcome.reason
                         is OpenAiAudioTranscriptionOutcome.Error -> openAiOutcome.reason
-                        else -> "OpenAI fallback error"
                     }
                     return AudioSliceAsrAttempt(
                         result = Result.failure(lastGeminiError ?: IllegalStateException(reason)),
-                        providerLabel = "OpenAI Fallback",
+                        providerLabel = openAiProviderLabel,
                         modelLabel = OpenAiFallbackBackendClient.DEFAULT_OPENAI_TRANSCRIPTION_MODEL,
                     )
                 }
@@ -3289,13 +3612,21 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         if (emptyResult != null) {
             return AudioSliceAsrAttempt(
                 result = Result.success(emptyResult),
-                providerLabel = "Firebase AI Logic",
+                providerLabel = "Gemini Direct API",
                 modelLabel = modelUsed,
             )
         }
+        val missingKey = !translationAiService.hasConfiguredGeminiKey() && !canUseOpenAiAudioFallback()
+        val finalError = lastGeminiError ?: if (missingKey) {
+            com.example.data.ai.MissingApiKeyException(
+                "Add a Gemini or OpenAI API key in AI Keys to translate live audio.",
+            )
+        } else {
+            IllegalStateException("Cloud ASR unavailable — check your API key and network")
+        }
         return AudioSliceAsrAttempt(
-            result = Result.failure(lastGeminiError ?: IllegalStateException("Cloud ASR unavailable")),
-            providerLabel = "Firebase AI Logic",
+            result = Result.failure(finalError),
+            providerLabel = if (missingKey) "No AI Key" else "AI Provider",
             modelLabel = modelUsed,
         )
     }
@@ -3333,19 +3664,25 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
         coverageLedger.recordWindowRequested()
         coverageLedger.markInProgress(sliceStartMs, sliceEndMs)
+        PlaybackAudioCaptureCoordinator.setTranscribingSlice(true)
+        flightRecorder.recordAiAttemptStart(sliceStartMs, sliceEndMs, slice.wavBytes.size)
         val preferLite = state.quotaSaverMode == QuotaSaverMode.QUOTA_SAVER || downgradedToLiteForStream
         val aiStartNano = System.nanoTime()
 
-        val attempt = transcribeAudioSliceWithOpenAiFallback(
-            audioBytes = slice.wavBytes,
-            audioMimeType = "audio/wav",
-            chunkStartMs = sliceStartMs,
-            chunkDurationMs = artifact.durationMs,
-            project = proj,
-            preferLiteModel = preferLite,
-            glossary = (proj.glossary + state.glossaryEntries).distinctBy { it.term.trim().lowercase() },
-            priorContextLines = recentCapturedContextLines.toList(),
-        )
+        val attempt = try {
+            transcribeAudioSliceWithOpenAiFallback(
+                audioBytes = slice.wavBytes,
+                audioMimeType = "audio/wav",
+                chunkStartMs = sliceStartMs,
+                chunkDurationMs = artifact.durationMs,
+                project = proj,
+                preferLiteModel = preferLite,
+                glossary = (proj.glossary + state.glossaryEntries).distinctBy { it.term.trim().lowercase() },
+                priorContextLines = recentCapturedContextLines.toList(),
+            )
+        } finally {
+            PlaybackAudioCaptureCoordinator.setTranscribingSlice(false)
+        }
         val result = attempt.result
         val providerLabel = attempt.providerLabel
         val modelLabel = attempt.modelLabel
@@ -3360,6 +3697,15 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 quotaCircuitBreakerTripped = true
             }
             val errMsg = err?.localizedMessage?.take(140) ?: "Audio transcription failed"
+            flightRecorder.recordAiAttemptOutcome(
+                sliceStartMs = sliceStartMs,
+                provider = providerLabel,
+                model = modelLabel,
+                latencyMs = aiElapsedMs,
+                cueCount = 0,
+                verifiedSilence = false,
+                errorMessage = errMsg,
+            )
             PlaybackAudioCaptureCoordinator.updateArtifactInferenceResult(
                 artifactId = artifact.artifactId,
                 aiInferenceMs = aiElapsedMs,
@@ -3378,6 +3724,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 failureReason = errMsg,
                 incrementRetry = true,
             )
+            _uiState.update { it.copy(statusBanner = errMsg) }
             syncCoverageUiState()
             return
         }
@@ -3387,6 +3734,14 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         coverageLedger.recordWindowCompleted()
 
         if (detailed.outcome == TranscriptionOutcome.VERIFIED_SILENCE || detailed.cues.isEmpty()) {
+            flightRecorder.recordAiAttemptOutcome(
+                sliceStartMs = sliceStartMs,
+                provider = providerLabel,
+                model = detailed.modelUsed.ifBlank { modelLabel },
+                latencyMs = aiElapsedMs,
+                cueCount = 0,
+                verifiedSilence = detailed.outcome == TranscriptionOutcome.VERIFIED_SILENCE,
+            )
             val note = if (detailed.outcome == TranscriptionOutcome.VERIFIED_SILENCE) {
                 "Verified non-speech / instrumental segment"
             } else {
@@ -3430,6 +3785,14 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             return
         }
 
+        flightRecorder.recordAiAttemptOutcome(
+            sliceStartMs = sliceStartMs,
+            provider = providerLabel,
+            model = detailed.modelUsed.ifBlank { modelLabel },
+            latencyMs = aiElapsedMs,
+            cueCount = detailed.cues.size,
+            verifiedSilence = false,
+        )
         val latestProj = _uiState.value.project
         var rawEvents = detailed.cues.map { c ->
             DialogueEvent(
@@ -3551,6 +3914,18 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             reviewOutcome?.coverageStatus == CoverageStatus.VERIFIED_DIALOGUE -> CoverageStatus.VERIFIED_DIALOGUE
             else -> CoverageStatus.RELEASED_FALLBACK
         }
+        // Live 1x audio slices finish recording + AI translation a few seconds after the speech was
+        // spoken, so their accurate timeline timestamps are already behind live playback. Enqueue
+        // them in the live display projection queue so manga speech bubbles appear immediately on
+        // screen while keeping exact media timestamps on the timeline for replay/scrubbing.
+        if (eventsToPublish.isNotEmpty()) {
+            liveCapturedCaptionQueue.enqueue(eventsToPublish)
+            flightRecorder.recordLiveBalloonsEnqueued(
+                cueCount = eventsToPublish.size,
+                firstPreview = eventsToPublish.first().translatedText.ifBlank { eventsToPublish.first().sourceText },
+                mediaTimeMs = _uiState.value.currentTimeMs,
+            )
+        }
         publishReleasedEventsToProject(
             startMs = sliceStartMs,
             endMs = sliceEndMs,
@@ -3643,6 +4018,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     fun onWebStreamPlaybackState(positionMs: Long, durationMs: Long, isPlaying: Boolean) {
         if (_uiState.value.project.videoSource.kind != VideoSourceKind.WEB_STREAM) return
+        flightRecorder.recordViewerPlaybackSample(positionMs, durationMs, isPlaying, "web")
         if (isPlaying) {
             lastStreamPlayDispatchedAtMs = 0L
         }
@@ -3883,6 +4259,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun onScoutWebStreamPlaybackState(positionMs: Long, durationMs: Long, isPlaying: Boolean) {
+        flightRecorder.recordScoutProgress(positionMs, isPlaying)
         handleScoutWebPlaybackUpdate(VideoSourceKind.WEB_STREAM, positionMs, durationMs, isPlaying)
     }
 
@@ -3974,6 +4351,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         val proj = state.project
         if (!state.dualInstanceEnabled || proj.videoSource.kind != VideoSourceKind.WEB_STREAM) return
         if (clean.isEmpty() || !WebNavigationGuard.isLikelyPlayableMediaUrl(clean)) return
+        flightRecorder.recordSniffedMediaStream(clean, if (stream.isHlsPlaylist) "hls" else "media", state.currentTimeMs)
 
         val prevUrl = discoveredWebMediaUrl
         val prevIsHls = prevUrl?.let { WebNavigationGuard.isHlsPlaylistUrl(it) } == true
@@ -4014,6 +4392,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun onScoutWebStreamAudioSlice(startMs: Long, base64Audio: String, mimeType: String) {
+        flightRecorder.recordScoutAudioSlice(startMs, (base64Audio.length * 3) / 4, mimeType)
         val state = _uiState.value
         val proj = state.project
         if (!state.dualInstanceEnabled || proj.videoSource.kind != VideoSourceKind.WEB_STREAM) return
@@ -4275,15 +4654,34 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun onViewerWebNavChanged(nav: WebNavigationState) {
-        val previousUrl = _uiState.value.viewerWebNav.currentUrl
+        val previous = _uiState.value.viewerWebNav
+        val previousUrl = previous.currentUrl
         if (_uiState.value.project.videoSource.kind == VideoSourceKind.WEB_STREAM &&
-            previousUrl.isNotBlank() && nav.currentUrl.isNotBlank() && previousUrl != nav.currentUrl
+            previousUrl.isNotBlank() && nav.currentUrl.isNotBlank() &&
+            canonicalNavPageKey(previousUrl) != canonicalNavPageKey(nav.currentUrl)
         ) {
             playbackCaptureNavigationGeneration += 1L
             invalidatePlaybackCaptureForSourceChange()
         }
+        if (nav.currentUrl != previous.currentUrl || nav.hasActiveVideo != previous.hasActiveVideo) {
+            flightRecorder.recordWebViewNav(
+                host = nav.currentHost,
+                url = nav.currentUrl,
+                hasActiveVideo = nav.hasActiveVideo,
+                blockedRedirects = nav.blockedRedirectCount,
+                mediaTimeMs = _uiState.value.currentTimeMs,
+            )
+        }
         _uiState.update { cur -> cur.copy(viewerWebNav = nav) }
         maybeAutoSyncScoutFromViewer()
+    }
+
+    private fun canonicalNavPageKey(url: String): String {
+        val withoutFragment = url.substringBefore('#').trim()
+        val parsed = runCatching { java.net.URI(withoutFragment) }.getOrNull() ?: return withoutFragment
+        val host = parsed.host.orEmpty().lowercase()
+        val path = parsed.path.orEmpty().trimEnd('/')
+        return if (host.isNotBlank()) "$host$path" else withoutFragment
     }
 
     fun onScoutWebNavChanged(nav: WebNavigationState) {
@@ -4931,6 +5329,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     fun toggleMute() {
         val nextMuted = !_uiState.value.isMuted
+        flightRecorder.recordUserTap("mute_toggled", "muted=$nextMuted", _uiState.value.currentTimeMs)
         exoPlayer.volume = if (nextMuted) 0f else 1f
         _uiState.update { it.copy(isMuted = nextMuted) }
         refreshPlaybackCaptureClock()
@@ -4938,6 +5337,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     fun setDisplayMode(mode: CaptionDisplayMode) {
         val normalized = mode.normalizedPrimaryMode()
+        flightRecorder.recordUserTap("display_mode_changed", normalized.name, _uiState.value.currentTimeMs)
         val previous = _uiState.value.displayMode
         if ((previous == CaptionDisplayMode.FIXED_ZONES) != (normalized == CaptionDisplayMode.FIXED_ZONES)) {
             layoutEngine.clearSmoothing()
@@ -5037,7 +5437,9 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun toggleFullscreenTheater() {
-        _uiState.update { it.copy(isFullscreenTheater = !it.isFullscreenTheater) }
+        val next = !_uiState.value.isFullscreenTheater
+        flightRecorder.recordUserTap("fullscreen_toggled", "fullscreen=$next", _uiState.value.currentTimeMs)
+        _uiState.update { it.copy(isFullscreenTheater = next) }
     }
 
     fun exitFullscreenTheater() {
@@ -5045,7 +5447,9 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun toggleEditMode() {
-        _uiState.update { it.copy(isEditMode = !it.isEditMode, selectedEventId = null) }
+        val next = !_uiState.value.isEditMode
+        flightRecorder.recordUserTap("edit_mode_toggled", "edit=$next", _uiState.value.currentTimeMs)
+        _uiState.update { it.copy(isEditMode = next, selectedEventId = null) }
     }
 
     fun selectEventForEditing(eventId: String?) {
@@ -5786,7 +6190,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         lookaheadJob?.cancel()
         downgradedToLiteForStream = false
         scoutHeartbeatService.resetForNewStream(
-            if (_uiState.value.quotaSaverMode == QuotaSaverMode.PRO_ACCURACY) "gemini-3.8-flash" else "gemini-3.5-flash-lite"
+            if (_uiState.value.quotaSaverMode == QuotaSaverMode.PRO_ACCURACY) com.example.data.ai.AiModelConfig.GEMINI_PRIMARY_MODEL else com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL
         )
         scoutHeartbeatService.setZeroCloudPaused(_uiState.value.quotaSaverMode == QuotaSaverMode.ZERO_CLOUD)
         _uiState.update { it.copy(scoutCaptionState = ScoutCaptionState.Idle) }
@@ -6563,17 +6967,22 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 return@launch
             }
 
-            // Step 1: Check persistent line translation cache first ($0 cost)
+            // Step 1: Check persistent line translation cache and per-line already-English bypass ($0 cost)
             val cachedLineUpdates = mutableMapOf<String, Pair<String, String>>()
             val uncachedEvents = mutableListOf<DialogueEvent>()
             translatable.forEach { evt ->
-                val cacheKey = ProjectStore.buildLineTranslationCacheKey(evt.sourceText, current.sourceLanguage, targetLang)
-                val cachedText = inMemoryTranslationCache[cacheKey]
-                if (!cachedText.isNullOrBlank()) {
-                    cachedLineUpdates[evt.id] = evt.sourceText to cachedText
+                if (com.example.data.ai.LanguageDetectionHelper.shouldSkipTranslation(evt.sourceText, targetLang)) {
+                    cachedLineUpdates[evt.id] = evt.sourceText to evt.sourceText
                     autoAnalyzedEventIds.add(evt.id)
                 } else {
-                    uncachedEvents.add(evt)
+                    val cacheKey = ProjectStore.buildLineTranslationCacheKey(evt.sourceText, current.sourceLanguage, targetLang)
+                    val cachedText = inMemoryTranslationCache[cacheKey]
+                    if (!cachedText.isNullOrBlank()) {
+                        cachedLineUpdates[evt.id] = evt.sourceText to cachedText
+                        autoAnalyzedEventIds.add(evt.id)
+                    } else {
+                        uncachedEvents.add(evt)
+                    }
                 }
             }
             if (cachedLineUpdates.isNotEmpty()) {
@@ -6801,7 +7210,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                             Result.failure(IllegalStateException("429 RESOURCE_EXHAUSTED Gemini quota exhausted"))
                         } else {
                             scoutHeartbeatService.executeWithBackoffRetry(
-                                modelName = if (useLite) "gemini-3.5-flash-lite" else "gemini-3.8-flash",
+                                modelName = if (useLite) com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL else com.example.data.ai.AiModelConfig.GEMINI_PRIMARY_MODEL,
                                 maxRetries = 2,
                                 onWarmToken = {
                                     com.example.data.ai.awaitWarmAppCheckToken(forceRefresh = true, timeoutMs = 4_000L)
@@ -7124,7 +7533,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 for ((idx, chunk) in chunks.withIndex()) {
                     if (!canInvokeCloudAi(requestCtx, enforceBoundary = false)) break
                     var result = scoutHeartbeatService.executeWithBackoffRetry(
-                        modelName = activeTier.modelId ?: "gemini-3.5-flash-lite",
+                        modelName = activeTier.modelId ?: com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL,
                         maxRetries = 2,
                         onWarmToken = {
                             com.example.data.ai.awaitWarmAppCheckToken(forceRefresh = true, timeoutMs = 4_000L)
@@ -7156,7 +7565,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                         activeTier = ScoutExecutionTier.LITE_AI
                         downgradedToLiteForStream = true
                         result = scoutHeartbeatService.executeWithBackoffRetry(
-                            modelName = activeTier.modelId ?: "gemini-3.5-flash-lite",
+                            modelName = activeTier.modelId ?: com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL,
                             maxRetries = 2,
                             onWarmToken = {
                                 com.example.data.ai.awaitWarmAppCheckToken(forceRefresh = true, timeoutMs = 4_000L)
@@ -7797,6 +8206,12 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
 
     fun loadProject(project: DialogueLensProject) {
         val sessionToken = nextSessionToken()
+        flightRecorder.startNewSession(
+            sourceKind = project.videoSource.kind,
+            title = project.title,
+            uriString = project.videoSource.uriString,
+        )
+        _uiState.update { if (it.activeDiagnosticReport != null) it.copy(activeDiagnosticReport = null) else it }
         analysisJob?.cancel()
         introJob?.cancel()
         lookaheadJob?.cancel()
@@ -8238,7 +8653,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 ) {
                     var asrRes: Result<AiAudioTranscriptionResult> = if (!quotaCircuitBreakerTripped) {
                         scoutHeartbeatService.executeWithBackoffRetry(
-                            modelName = activeTier.modelId ?: "gemini-3.5-flash-lite",
+                            modelName = activeTier.modelId ?: com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL,
                             maxRetries = 3,
                             onWarmToken = {
                                 com.example.data.ai.awaitWarmAppCheckToken(forceRefresh = true, timeoutMs = 4_000L)
@@ -8298,7 +8713,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                         downgradedToLiteForStream = true
                         coverageLedger.recordQuotaFallbackTransition()
                         asrRes = scoutHeartbeatService.executeWithBackoffRetry(
-                            modelName = activeTier.modelId ?: "gemini-3.5-flash-lite",
+                            modelName = activeTier.modelId ?: com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL,
                             maxRetries = 2,
                             onWarmToken = {
                                 com.example.data.ai.awaitWarmAppCheckToken(forceRefresh = true, timeoutMs = 4_000L)
@@ -8521,7 +8936,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                                     Result.failure(IllegalStateException("429 RESOURCE_EXHAUSTED Gemini quota exhausted"))
                                 } else {
                                     scoutHeartbeatService.executeWithBackoffRetry(
-                                        modelName = if (useLite) "gemini-3.5-flash-lite" else (activeTier.modelId ?: "gemini-3.8-flash"),
+                                        modelName = if (useLite) com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL else (activeTier.modelId ?: com.example.data.ai.AiModelConfig.GEMINI_PRIMARY_MODEL),
                                         maxRetries = 2,
                                         shouldContinue = {
                                             canInvokeCloudAi(winRequestCtx, nextWin.startMs, nextWin.endMs, enforceBoundary = true)
@@ -8806,7 +9221,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         downgradedToLiteForStream = false
         pendingWebTimedTextFallback = null
         scoutHeartbeatService.resetForNewStream(
-            if (_uiState.value.quotaSaverMode == QuotaSaverMode.PRO_ACCURACY) "gemini-3.8-flash" else "gemini-3.5-flash-lite"
+            if (_uiState.value.quotaSaverMode == QuotaSaverMode.PRO_ACCURACY) com.example.data.ai.AiModelConfig.GEMINI_PRIMARY_MODEL else com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL
         )
         scoutHeartbeatService.setZeroCloudPaused(_uiState.value.quotaSaverMode == QuotaSaverMode.ZERO_CLOUD)
         lastScoutSeekSentAtMs = 0L
@@ -9136,6 +9551,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                 }
             } else if (restoredFromCache) {
                 if (!fullyCached) {
+                    startBackgroundPrepMonitor(ytProject.id, ytProject.title)
                     runYouTubeScoutTranscriptPipeline(
                         projectId = ytProject.id,
                         videoId = youtubeVideoId,
@@ -9144,6 +9560,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
                     )
                 }
             } else {
+                startBackgroundPrepMonitor(ytProject.id, ytProject.title)
                 runYouTubeScoutTranscriptPipeline(
                     projectId = ytProject.id,
                     videoId = youtubeVideoId,
@@ -10627,7 +11044,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         downgradedToLiteForStream = false
         pendingWebTimedTextFallback = null
         scoutHeartbeatService.resetForNewStream(
-            if (_uiState.value.quotaSaverMode == QuotaSaverMode.PRO_ACCURACY) "gemini-3.8-flash" else "gemini-3.5-flash-lite"
+            if (_uiState.value.quotaSaverMode == QuotaSaverMode.PRO_ACCURACY) com.example.data.ai.AiModelConfig.GEMINI_PRIMARY_MODEL else com.example.data.ai.AiModelConfig.GEMINI_LITE_MODEL
         )
         scoutHeartbeatService.setZeroCloudPaused(_uiState.value.quotaSaverMode == QuotaSaverMode.ZERO_CLOUD)
         _uiState.update { it.copy(scoutCaptionState = ScoutCaptionState.Idle) }
@@ -10830,6 +11247,9 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
             projectStore.saveProject(webProject)
             refreshSavedProjects()
 
+            if (cues.isEmpty()) {
+                startBackgroundPrepMonitor(webProject.id, webProject.title)
+            }
             if (_uiState.value.dualInstanceEnabled) {
                 startWebScoutPlaybackFromStart(webProject.id)
             }
@@ -11739,9 +12159,155 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         return words.take(half).joinToString(" ") to words.drop(half).joinToString(" ")
     }
 
+    /**
+     * Tracks initial video preparation elapsed time. Once preparation exceeds 12 seconds,
+     * enables seamless background handoff (letting the user browse other things inside or outside
+     * the app while scouts keep gathering and translating dialogue) and posts a ready notification
+     * the moment speech bubbles are ready.
+     */
+    private fun startBackgroundPrepMonitor(projectId: String, title: String) {
+        backgroundPrepTrackerJob?.cancel()
+        val startedAt = System.currentTimeMillis()
+        _uiState.update {
+            it.copy(
+                backgroundPrep = BackgroundPrepState(
+                    isPreparing = true,
+                    isMinimizedToBackground = false,
+                    startedAtEpochMs = startedAt,
+                    elapsedMs = 0L,
+                    projectId = projectId,
+                    projectTitle = title,
+                    statusText = it.scoutStatusText.ifBlank { "Scouts gathering dialogue & speakers..." },
+                    readyLinesCount = it.project.dialogueEvents.size,
+                    isReadyToWatch = false,
+                )
+            )
+        }
+        backgroundPrepTrackerJob = viewModelScope.launch {
+            var serviceStarted = false
+            while (true) {
+                delay(1_000L)
+                val cur = _uiState.value
+                if (cur.project.id != projectId) {
+                    if (serviceStarted) com.example.domain.background.BackgroundPrepService.stop(appContext)
+                    _uiState.update { it.copy(backgroundPrep = BackgroundPrepState()) }
+                    return@launch
+                }
+                val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L)
+                val cueCount = cur.project.dialogueEvents.size
+                val isOpeningReady = cur.isOpeningSpeakersReady ||
+                    (cueCount > 0 && !cur.readinessSnapshot.isBufferingHoldActive && !cur.isCinemaIntroActive)
+                if (isOpeningReady) {
+                    val wasBackgrounded = cur.backgroundPrep.isMinimizedToBackground ||
+                        elapsed >= com.example.domain.background.BackgroundPrepService.BACKGROUND_HANDOFF_THRESHOLD_MS
+                    _uiState.update {
+                        it.copy(
+                            backgroundPrep = it.backgroundPrep.copy(
+                                isPreparing = false,
+                                elapsedMs = elapsed,
+                                readyLinesCount = cueCount,
+                                statusText = "Ready to watch!",
+                                isReadyToWatch = it.backgroundPrep.isMinimizedToBackground,
+                            )
+                        )
+                    }
+                    if (wasBackgrounded) {
+                        com.example.domain.background.BackgroundPrepService.notifyReadyAndStop(
+                            context = appContext,
+                            title = cur.project.title.ifBlank { title },
+                            readyLines = cueCount,
+                        )
+                    } else if (serviceStarted) {
+                        com.example.domain.background.BackgroundPrepService.stop(appContext)
+                    }
+                    return@launch
+                }
+
+                val liveStatus = cur.scoutStatusText.ifBlank { "Scouts gathering & translating dialogue..." }
+                val shouldRunService = cur.backgroundPrep.isMinimizedToBackground ||
+                    elapsed >= com.example.domain.background.BackgroundPrepService.BACKGROUND_HANDOFF_THRESHOLD_MS
+                if (shouldRunService) {
+                    serviceStarted = true
+                    com.example.domain.background.BackgroundPrepService.startOrUpdate(
+                        context = appContext,
+                        title = cur.project.title.ifBlank { title },
+                        statusText = liveStatus,
+                        readyLines = cueCount,
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        backgroundPrep = it.backgroundPrep.copy(
+                            isPreparing = true,
+                            elapsedMs = elapsed,
+                            projectTitle = cur.project.title.ifBlank { title },
+                            statusText = liveStatus,
+                            readyLinesCount = cueCount,
+                            isReadyToWatch = false,
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Moves active video preparation to the background so the user can freely browse the library
+     * or switch to other apps while scouts finish gathering opening speech bubbles.
+     */
+    fun moveCurrentPrepToBackground() {
+        val cur = _uiState.value
+        val title = cur.project.title.ifBlank { "Video" }
+        val status = cur.scoutStatusText.ifBlank { "Scouts gathering & translating dialogue..." }
+        com.example.domain.background.BackgroundPrepService.startOrUpdate(
+            context = appContext,
+            title = title,
+            statusText = status,
+            readyLines = cur.project.dialogueEvents.size,
+        )
+        _uiState.update {
+            it.copy(
+                activeDestination = AppDestination.LIBRARY,
+                showStartLauncher = true,
+                backgroundPrep = it.backgroundPrep.copy(
+                    isPreparing = !it.isOpeningSpeakersReady,
+                    isMinimizedToBackground = true,
+                    projectId = cur.project.id,
+                    projectTitle = title,
+                    statusText = status,
+                    readyLinesCount = cur.project.dialogueEvents.size,
+                    isReadyToWatch = it.isOpeningSpeakersReady,
+                ),
+                statusBanner = "Loading \"$title\" in background — we'll notify you when it's ready.",
+            )
+        }
+    }
+
+    /**
+     * Returns immediately to the video that was preparing in the background.
+     */
+    fun resumeBackgroundPrepProject() {
+        val cur = _uiState.value
+        if (!cur.backgroundPrep.isPreparing) {
+            com.example.domain.background.BackgroundPrepService.stop(appContext)
+        }
+        _uiState.update {
+            it.copy(
+                activeDestination = AppDestination.WATCH,
+                showStartLauncher = false,
+                backgroundPrep = it.backgroundPrep.copy(
+                    isMinimizedToBackground = false,
+                    isReadyToWatch = false,
+                ),
+            )
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
         scoutHeartbeatService.stopMonitoring()
+        backgroundPrepTrackerJob?.cancel()
+        com.example.domain.background.BackgroundPrepService.stop(appContext)
         audioBridgeTelemetryJob?.cancel()
         audioBridgeSliceJob?.cancel()
         if (PlaybackAudioCaptureCoordinator.state.value.isCaptureActive) {
@@ -11756,6 +12322,7 @@ class DialogueLensViewModel(application: Application) : AndroidViewModel(applica
         speakerToastJob?.cancel()
         introJob?.cancel()
         lookaheadJob?.cancel()
+        runCatching { videoAnalyzer.close() }
         exoPlayer.release()
     }
 }

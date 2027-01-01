@@ -64,10 +64,15 @@ class VideoExporter(private val context: Context) {
         val tempOut = File(context.cacheDir, "dlens_export_${System.currentTimeMillis()}.mp4")
         if (tempOut.exists()) tempOut.delete()
 
-        val renderWidth = project.videoSource.width.coerceIn(640, 1280)
-        val renderHeight = project.videoSource.height.coerceIn(360, 720)
+        val srcW = project.videoSource.width.coerceAtLeast(1)
+        val srcH = project.videoSource.height.coerceAtLeast(1)
+        val maxEdge = 1280f
+        val scale = (maxEdge / maxOf(srcW, srcH).toFloat()).coerceAtMost(1f)
+        val renderWidth = ((srcW * scale).toInt() and 0xFFFE).coerceAtLeast(360)
+        val renderHeight = ((srcH * scale).toInt() and 0xFFFE).coerceAtLeast(360)
         val balloonOverlay = DialogueBalloonBitmapOverlay(project, renderWidth, renderHeight)
 
+        var cancelled = false
         try {
             val effects = Effects(
                 /* audioProcessors = */ emptyList(),
@@ -86,8 +91,13 @@ class VideoExporter(private val context: Context) {
                     }
                 } ?: error("Could not open destination output stream for MP4 export.")
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            cancelled = true
+            throw ce
         } finally {
-            runCatching { balloonOverlay.releaseBitmap() }
+            if (!cancelled) {
+                runCatching { balloonOverlay.releaseBitmap() }
+            }
             runCatching { tempOut.delete() }
         }
     }
@@ -99,10 +109,13 @@ class VideoExporter(private val context: Context) {
     ) = withContext(Dispatchers.Main) {
         suspendCancellableCoroutine<Unit> { cont ->
             var finished = false
+            val handler = android.os.Handler(android.os.Looper.getMainLooper())
+            var pollRunnable: Runnable? = null
             val transformer = Transformer.Builder(context)
                 .addListener(object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                         finished = true
+                        pollRunnable?.let { handler.removeCallbacks(it) }
                         onProgress(1f)
                         if (cont.isActive) cont.resume(Unit)
                     }
@@ -113,20 +126,15 @@ class VideoExporter(private val context: Context) {
                         exportException: ExportException,
                     ) {
                         finished = true
+                        pollRunnable?.let { handler.removeCallbacks(it) }
                         if (cont.isActive) cont.resumeWithException(exportException)
                     }
                 })
                 .build()
 
             transformer.start(editedMediaItem, outputPath)
-            cont.invokeOnCancellation {
-                runCatching { transformer.cancel() }
-            }
-
-            // Poll export progress cleanly until Transformer invokes onCompleted/onError
             val holder = ProgressHolder()
-            val handler = android.os.Handler(android.os.Looper.getMainLooper())
-            val pollRunnable = object : Runnable {
+            val activePollRunnable = object : Runnable {
                 override fun run() {
                     if (finished || !cont.isActive) return
                     val state = transformer.getProgress(holder)
@@ -136,7 +144,13 @@ class VideoExporter(private val context: Context) {
                     handler.postDelayed(this, 180L)
                 }
             }
-            handler.postDelayed(pollRunnable, 120L)
+            pollRunnable = activePollRunnable
+            cont.invokeOnCancellation {
+                finished = true
+                handler.removeCallbacks(activePollRunnable)
+                runCatching { transformer.cancel() }
+            }
+            handler.postDelayed(activePollRunnable, 120L)
         }
     }
 
@@ -169,7 +183,8 @@ class VideoExporter(private val context: Context) {
         }
 
         override fun getBitmap(presentationTimeUs: Long): Bitmap {
-            val timeMs = (presentationTimeUs / 1000L).coerceAtLeast(0L)
+            val rawTimeMs = (presentationTimeUs / 1000L).coerceAtLeast(0L)
+            val timeMs = (rawTimeMs - project.subtitleOffsetMs).coerceAtLeast(0L)
             val bucketMs = (timeMs / 100L) * 100L
             if (bucketMs == lastRenderedBucketMs) return bitmap
             lastRenderedBucketMs = bucketMs

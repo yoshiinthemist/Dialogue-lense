@@ -1068,6 +1068,12 @@ class Scout2IndependentReviewer {
             for (w in words) {
                 if (w == "nt" || w in NEGATION_WORDS) count++
             }
+            // Japanese text has no spaces between tokens; match common negative forms directly
+            val jaNegationPattern = Regex("ではない|じゃない|ません|なかった|ない(?![ぁ-ん])")
+            val hasJapanese = text.any { it.code in 0x3040..0x30FF }
+            if (hasJapanese) {
+                count += jaNegationPattern.findAll(text).count()
+            }
             return count
         }
 
@@ -1083,11 +1089,17 @@ class Scout2IndependentReviewer {
         private fun extractInternalProperEntities(text: String): Set<String> {
             val rawTokens = text.trim().split(Regex("\\s+"))
             if (rawTokens.size <= 1) return emptySet()
-            return rawTokens.drop(1)
-                .map { it.trim { ch -> !ch.isLetter() } }
-                .filter { tok -> tok.length >= 3 && tok[0].isUpperCase() && tok.drop(1).any { it.isLowerCase() } }
-                .map { it.lowercase() }
-                .toSet()
+            val out = mutableSetOf<String>()
+            for (i in 1 until rawTokens.size) {
+                val prev = rawTokens[i - 1]
+                val prevEndedSentence = prev.endsWith('.') || prev.endsWith('!') || prev.endsWith('?') || prev.endsWith('。')
+                if (prevEndedSentence) continue
+                val tok = rawTokens[i].trim { ch -> !ch.isLetter() }
+                if (tok.length >= 3 && tok[0].isUpperCase() && tok.drop(1).any { it.isLowerCase() }) {
+                    out.add(tok.lowercase())
+                }
+            }
+            return out
         }
 
         fun detectDominantScriptLanguage(text: String): String {

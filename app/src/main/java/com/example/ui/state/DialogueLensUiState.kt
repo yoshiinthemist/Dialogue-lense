@@ -171,4 +171,25 @@ data class DialogueLensUiState(
     val openAiCapReached: Boolean = false,
     val openAiFallbackStatusMessage: String = "",
     val showOpenAiFallbackConfirmDialog: Boolean = false,
+    val apiKeySnapshot: com.example.data.ai.ApiKeySnapshot = com.example.data.ai.ApiKeySnapshot(),
+    val geminiConnectionStatus: String = "",
+    val isTestingGeminiConnection: Boolean = false,
+    val backgroundPrep: BackgroundPrepState = BackgroundPrepState(),
+    val activeDiagnosticReport: com.example.domain.diagnostics.SessionDiagnosticReport? = null,
 )
+
+data class BackgroundPrepState(
+    val isPreparing: Boolean = false,
+    val isMinimizedToBackground: Boolean = false,
+    val startedAtEpochMs: Long = 0L,
+    val elapsedMs: Long = 0L,
+    val projectId: String = "",
+    val projectTitle: String = "",
+    val statusText: String = "",
+    val readyLinesCount: Int = 0,
+    val isReadyToWatch: Boolean = false,
+) {
+    val exceedsTwelveSeconds: Boolean
+        get() = isPreparing && elapsedMs >= com.example.domain.background.BackgroundPrepService.BACKGROUND_HANDOFF_THRESHOLD_MS
+}
+

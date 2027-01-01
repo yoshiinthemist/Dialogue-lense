@@ -146,6 +146,12 @@ fun MediaImportSheet(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
             selectedVideoUri = uri
             selectedVideoName = uri.lastPathSegment?.substringAfterLast('/') ?: "Local MP4"
         }
@@ -155,6 +161,12 @@ fun MediaImportSheet(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
             selectedSubtitleUri = uri
             selectedSubtitleName = uri.lastPathSegment?.substringAfterLast('/') ?: "subtitles.srt"
         }
@@ -400,7 +412,7 @@ fun MediaImportSheet(
                                             Intent.ACTION_VIEW,
                                             Uri.parse("https://www.youtube.com/watch?v=$extractedYoutubeId")
                                         )
-                                        context.startActivity(intent)
+                                        runCatching { context.startActivity(intent) }
                                     }
                                 ) {
                                     Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -553,6 +565,13 @@ fun ProjectAndPrivacySheet(
     openAiBackendConfigured: Boolean = false,
     openAiCapReached: Boolean = false,
     openAiFallbackStatusMessage: String = "",
+    apiKeySnapshot: com.example.data.ai.ApiKeySnapshot = com.example.data.ai.ApiKeySnapshot(),
+    geminiConnectionStatus: String = "",
+    isTestingGeminiConnection: Boolean = false,
+    onSaveGeminiApiKey: (String) -> Unit = {},
+    onSaveOpenAiApiKey: (String) -> Unit = {},
+    onSelectPrimaryAiProvider: (com.example.data.ai.PrimaryAiProvider) -> Unit = {},
+    onTestGeminiConnection: () -> Unit = {},
     onUpdateOpenAiBackendUrl: (String) -> Unit = {},
     onUpdateOpenAiSpendingCapUsd: (Float) -> Unit = {},
     onRequestEnableOpenAiFallback: () -> Unit = {},
@@ -574,6 +593,10 @@ fun ProjectAndPrivacySheet(
     var draftCapText by remember(openAiSpendingCapUsd) {
         mutableStateOf(String.format(java.util.Locale.US, "%.2f", openAiSpendingCapUsd))
     }
+    var draftGeminiKey by remember { mutableStateOf("") }
+    var draftOpenAiKey by remember { mutableStateOf("") }
+    var confirmDeleteProject by remember { mutableStateOf(false) }
+    var confirmWipeAll by remember { mutableStateOf(false) }
     LaunchedEffect(openAiBackendUrl) {
         if (draftBackendUrl != openAiBackendUrl) {
             draftBackendUrl = openAiBackendUrl
@@ -581,6 +604,50 @@ fun ProjectAndPrivacySheet(
     }
     LaunchedEffect(openAiSpendingCapUsd) {
         draftCapText = String.format(java.util.Locale.US, "%.2f", openAiSpendingCapUsd)
+    }
+
+    if (confirmDeleteProject) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirmDeleteProject = false },
+            title = { Text("Delete this project?") },
+            text = { Text("This removes \"${currentProject.title}\" and its saved captions from this device.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDeleteProject = false
+                        onDeleteCurrentProject()
+                        onDismiss()
+                    },
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteProject = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (confirmWipeAll) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirmWipeAll = false },
+            title = { Text("Wipe all local data?") },
+            text = { Text("This permanently deletes all saved projects, cached transcripts, and local history on this device.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmWipeAll = false
+                        onWipeAllProjects()
+                        onDismiss()
+                    },
+                ) {
+                    Text("Wipe All", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmWipeAll = false }) { Text("Cancel") }
+            },
+        )
     }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -600,7 +667,166 @@ fun ProjectAndPrivacySheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Icon(Icons.Filled.PrivacyTip, contentDescription = null, tint = LensSky)
-                Text("Project Files & Privacy", style = MaterialTheme.typography.headlineSmall)
+                Text("AI Providers, Files & Privacy", style = MaterialTheme.typography.headlineSmall)
+            }
+
+            // Standalone Direct AI Provider & Encrypted BYOK Keys
+            Surface(
+                color = CinemaElevated,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, LensSky.copy(alpha = 0.45f)),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Filled.Security, contentDescription = null, tint = LensSky, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = "Standalone AI Providers (Encrypted On-Device)",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = LensSky,
+                        )
+                    }
+                    Text(
+                        text = "Connect directly to Gemini API (free tier available) and/or OpenAI Platform API (Whisper + GPT-4o-mini). Keys are encrypted via Android Keystore on this device.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        com.example.data.ai.PrimaryAiProvider.entries.forEach { provider ->
+                            val shortLabel = when (provider) {
+                                com.example.data.ai.PrimaryAiProvider.AUTO -> "Auto"
+                                com.example.data.ai.PrimaryAiProvider.GEMINI_ONLY -> "Gemini"
+                                com.example.data.ai.PrimaryAiProvider.OPENAI_PRIMARY -> "OpenAI 1st"
+                            }
+                            FilterChip(
+                                selected = apiKeySnapshot.primaryProvider == provider,
+                                onClick = { onSelectPrimaryAiProvider(provider) },
+                                label = { Text(shortLabel, fontSize = 11.sp) },
+                                modifier = Modifier.testTag("ai_provider_chip_${provider.name}"),
+                            )
+                        }
+                    }
+
+                    // Gemini API Key
+                    Text(
+                        text = if (apiKeySnapshot.hasGeminiKey) {
+                            "Gemini Key: ${apiKeySnapshot.geminiKeyMask} (${com.example.data.ai.AiModelConfig.GEMINI_PRIMARY_MODEL})"
+                        } else {
+                            "Gemini API Key (not set — free key at aistudio.google.com/apikey)"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (apiKeySnapshot.hasGeminiKey) LensMint else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = draftGeminiKey,
+                            onValueChange = { draftGeminiKey = it },
+                            label = { Text("Gemini Developer Key") },
+                            placeholder = { Text("Paste Gemini key") },
+                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("gemini_api_key_input"),
+                        )
+                        Button(
+                            onClick = {
+                                onSaveGeminiApiKey(draftGeminiKey)
+                                draftGeminiKey = ""
+                            },
+                            enabled = draftGeminiKey.isNotBlank(),
+                            modifier = Modifier.testTag("save_gemini_key_button"),
+                        ) {
+                            Text("Save", fontSize = 12.sp)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = onTestGeminiConnection,
+                            enabled = apiKeySnapshot.hasGeminiKey && !isTestingGeminiConnection,
+                            modifier = Modifier.testTag("test_gemini_connection_button"),
+                        ) {
+                            Text(if (isTestingGeminiConnection) "Testing..." else "Test Gemini", fontSize = 12.sp)
+                        }
+                        if (apiKeySnapshot.geminiKeyFromUser) {
+                            TextButton(onClick = { onSaveGeminiApiKey("") }) {
+                                Text("Clear", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                            }
+                        }
+                        if (geminiConnectionStatus.isNotBlank()) {
+                            Text(
+                                text = geminiConnectionStatus,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    // OpenAI Platform Key (optional direct mode)
+                    Text(
+                        text = if (apiKeySnapshot.hasOpenAiKey) {
+                            "OpenAI Key: ${apiKeySnapshot.openAiKeyMask} (Whisper + gpt-4o-mini)"
+                        } else {
+                            "OpenAI Platform Key (optional — pay-as-you-go at platform.openai.com)"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (apiKeySnapshot.hasOpenAiKey) LensMint else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = draftOpenAiKey,
+                            onValueChange = { draftOpenAiKey = it },
+                            label = { Text("OpenAI Platform Key") },
+                            placeholder = { Text("Paste OpenAI key") },
+                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("openai_api_key_input"),
+                        )
+                        Button(
+                            onClick = {
+                                onSaveOpenAiApiKey(draftOpenAiKey)
+                                draftOpenAiKey = ""
+                            },
+                            enabled = draftOpenAiKey.isNotBlank(),
+                            modifier = Modifier.testTag("save_openai_key_button"),
+                        ) {
+                            Text("Save", fontSize = 12.sp)
+                        }
+                        if (apiKeySnapshot.openAiKeyFromUser) {
+                            TextButton(onClick = { onSaveOpenAiApiKey("") }) {
+                                Text("Clear", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
             }
 
             // Clear Privacy Model Disclosure
@@ -791,9 +1017,9 @@ fun ProjectAndPrivacySheet(
                             val detail = openAiFallbackStatusMessage.ifBlank {
                                 when {
                                     openAiCapReached -> "Spending cap reached — paid fallback paused."
-                                    openAiBackendConfigured && openAiFallbackEnabled -> "Server secret verified and ready on quota exhaustion."
-                                    openAiBackendUrl.isBlank() -> "Backend not configured."
-                                    else -> "Tap Check Backend Status to verify server health."
+                                    openAiBackendConfigured && openAiFallbackEnabled -> "OpenAI key/backend verified and ready."
+                                    openAiBackendUrl.isBlank() && !apiKeySnapshot.hasOpenAiKey -> "Add an OpenAI key above or a backend URL."
+                                    else -> "Tap Check Status to verify."
                                 }
                             }
                             Text(
@@ -947,10 +1173,7 @@ fun ProjectAndPrivacySheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 OutlinedButton(
-                    onClick = {
-                        onDeleteCurrentProject()
-                        onDismiss()
-                    },
+                    onClick = { confirmDeleteProject = true },
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
                     modifier = Modifier
                         .weight(1f)
@@ -962,10 +1185,7 @@ fun ProjectAndPrivacySheet(
                 }
 
                 TextButton(
-                    onClick = {
-                        onWipeAllProjects()
-                        onDismiss()
-                    },
+                    onClick = { confirmWipeAll = true },
                     modifier = Modifier.weight(1f),
                 ) {
                     Text("Wipe All Local Data", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
@@ -978,11 +1198,18 @@ fun ProjectAndPrivacySheet(
 internal fun extractYouTubeId(url: String): String? {
     val trimmed = url.trim()
     if (trimmed.isEmpty()) return null
+    val bareIdRegex = Regex("""^[0-9A-Za-z_-]{11}$""")
+    if (bareIdRegex.matches(trimmed)) return trimmed
+
+    val lower = trimmed.lowercase()
+    val isYouTubeHost = Regex("""^(?:https?://)?(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)(?:[/?#]|$)""")
+        .containsMatchIn(lower)
+    if (!isYouTubeHost) return null
+
     val patterns = listOf(
-        Regex("""(?:v=|/)([0-9A-Za-z_-]{11})(?:[?&/#]|$)"""),
-        Regex("""youtu\.be/([0-9A-Za-z_-]{11})"""),
-        Regex("""shorts/([0-9A-Za-z_-]{11})"""),
-        Regex("""live/([0-9A-Za-z_-]{11})"""),
+        Regex("""[?&]v=([0-9A-Za-z_-]{11})(?:[&#]|$)"""),
+        Regex("""youtu\.be/([0-9A-Za-z_-]{11})(?:[?&/#]|$)"""),
+        Regex("""youtube(?:-nocookie)?\.com/(?:shorts|live|embed|v)/([0-9A-Za-z_-]{11})(?:[?&/#]|$)"""),
     )
     return patterns.firstNotNullOfOrNull { it.find(trimmed)?.groupValues?.getOrNull(1) }
 }

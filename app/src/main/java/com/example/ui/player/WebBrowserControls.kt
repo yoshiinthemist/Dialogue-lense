@@ -393,6 +393,7 @@ fun ScoutBrowserInspectorModal(
     onScoutSniffedMediaStream: (SniffedWebMediaStream) -> Unit = {},
     onScoutAudioSlice: (Long, String, String) -> Unit,
     onScoutNavChanged: (WebNavigationState) -> Unit,
+    onScoutPlaybackDiagnostic: (String) -> Unit = {},
     onScoutBack: () -> Unit,
     onScoutForward: () -> Unit,
     onScoutRefresh: () -> Unit,
@@ -539,7 +540,7 @@ fun ScoutBrowserInspectorModal(
                                     scoutNav.isAdRedirectSuspected ->
                                         "Scout hit an ad or redirect — clear it below, go Back, or Match Viewer."
                                     scoutNav.hasActiveVideo ->
-                                        "Video found @ ${SubtitleParser.formatCompactTime(scoutTimeMs)}. Playback and caption readiness are checked separately."
+                                        "Video found @ ${SubtitleParser.formatCompactTime(scoutTimeMs)}. Scout stays muted on speakers by design; audio taps silently or via Viewer 'Capture Audio'."
                                     else ->
                                         "No active <video> yet — clear ads, log in, tap Play, or Match Viewer."
                                 },
@@ -575,6 +576,7 @@ fun ScoutBrowserInspectorModal(
                             onCapturedAudioSlice = onScoutAudioSlice,
                             navCommand = scoutNavCommand,
                             onNavigationStateChange = onScoutNavChanged,
+                            onPlaybackDiagnostic = onScoutPlaybackDiagnostic,
                             sessionHolder = scoutSessionHolder,
                             autoDisposeOnLeave = false,
                             modifier = Modifier.fillMaxSize(),

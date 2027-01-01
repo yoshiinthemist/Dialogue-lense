@@ -16,3 +16,11 @@
 local.properties
 .env
 debug.keystore
+**/node_modules/
+**/dist/
+**/dist-server/
+**/*.sqlite
+**/*.sqlite-shm
+**/*.sqlite-wal
+**/test-results/
+**/playwright-report/

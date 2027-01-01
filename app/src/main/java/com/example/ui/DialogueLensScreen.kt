@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -173,7 +174,9 @@ import com.example.ui.theme.NonSpeakerBubbleWhite
 import com.example.ui.theme.SpeakerAccentPalette
 import com.example.ui.theme.UnknownSpeakerGray
 import com.example.ui.theme.WarmAmber
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private data class PendingSubtitleExport(
     val project: DialogueLensProject,
@@ -218,6 +221,20 @@ fun DialogueLensScreen(
             youtubeSessionHolder.dispose()
         }
     }
+
+    val viewerWebStreamSessionHolder = remember(
+        state.project.id,
+        state.project.videoSource.uriString,
+    ) {
+        com.example.ui.player.WebStreamSessionHolder()
+    }
+    DisposableEffect(viewerWebStreamSessionHolder) {
+        onDispose {
+            viewerWebStreamSessionHolder.dispose()
+        }
+    }
+
+    val ioExportScope = androidx.compose.runtime.rememberCoroutineScope()
 
     val exportJsonLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -379,9 +396,11 @@ fun DialogueLensScreen(
         if (uri != null) {
             val captured = viewModel.getLatestCapturedWavBytes()
             if (captured != null) {
-                runCatching {
-                    context.contentResolver.openOutputStream(uri)?.use { out ->
-                        out.write(captured.second)
+                ioExportScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(captured.second)
+                        }
                     }
                 }
             }
@@ -393,9 +412,11 @@ fun DialogueLensScreen(
     ) { uri ->
         if (uri != null) {
             val json = viewModel.buildAudioCaptureProofJson()
-            runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(json.toByteArray(Charsets.UTF_8))
+            ioExportScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                    }
                 }
             }
         }
@@ -473,6 +494,75 @@ fun DialogueLensScreen(
         )
     }
 
+    if (showPrivacySheet) {
+        ProjectAndPrivacySheet(
+            currentProject = state.project,
+            savedProjects = state.savedProjects,
+            exportProgress = state.exportProgress,
+            openAiFallbackEnabled = state.openAiFallbackEnabled,
+            openAiBackendUrl = state.openAiBackendUrl,
+            openAiSpendingCapUsd = state.openAiSpendingCapUsd,
+            openAiSpentUsd = state.openAiSpentUsd,
+            openAiBackendConfigured = state.openAiBackendConfigured,
+            openAiCapReached = state.openAiCapReached,
+            openAiFallbackStatusMessage = state.openAiFallbackStatusMessage,
+            apiKeySnapshot = state.apiKeySnapshot,
+            geminiConnectionStatus = state.geminiConnectionStatus,
+            isTestingGeminiConnection = state.isTestingGeminiConnection,
+            onSaveGeminiApiKey = viewModel::saveGeminiApiKey,
+            onSaveOpenAiApiKey = viewModel::saveOpenAiApiKey,
+            onSelectPrimaryAiProvider = viewModel::setPrimaryAiProvider,
+            onTestGeminiConnection = viewModel::testGeminiConnection,
+            onUpdateOpenAiBackendUrl = viewModel::updateOpenAiBackendUrl,
+            onUpdateOpenAiSpendingCapUsd = viewModel::updateOpenAiSpendingCapUsd,
+            onRequestEnableOpenAiFallback = viewModel::requestEnableOpenAiFallback,
+            onDisableOpenAiFallback = viewModel::disableOpenAiFallback,
+            onRefreshOpenAiStatus = viewModel::refreshOpenAiBackendStatus,
+            onDismiss = { showPrivacySheet = false },
+            onExportProjectJson = {
+                val safeName = state.project.title.replace(Regex("[^A-Za-z0-9_-]"), "_").take(24)
+                exportJsonLauncher.launch("${safeName}.dlens.json")
+            },
+            onExportSrt = {
+                launchSafSubtitleExport(
+                    project = state.project,
+                    format = SubtitleParser.SubtitleExportFormat.SRT,
+                    includeSpeakerPrefixes = true,
+                    translationMode = state.project.translationMode,
+                )
+            },
+            onExportVtt = {
+                launchSafSubtitleExport(
+                    project = state.project,
+                    format = SubtitleParser.SubtitleExportFormat.VTT,
+                    includeSpeakerPrefixes = true,
+                    translationMode = state.project.translationMode,
+                )
+            },
+            onExportAss = {
+                launchSafSubtitleExport(
+                    project = state.project,
+                    format = SubtitleParser.SubtitleExportFormat.ASS,
+                    includeSpeakerPrefixes = true,
+                    translationMode = state.project.translationMode,
+                )
+            },
+            onOpenSubtitleExportOptions = {
+                subtitleExportProject = state.project
+            },
+            onExportBurnedMp4 = {
+                val safeName = state.project.title.replace(Regex("[^A-Za-z0-9_-]"), "_").take(24)
+                exportMp4Launcher.launch("${safeName}_dialoguelens.mp4")
+            },
+            onImportProjectJson = {
+                importJsonLauncher.launch(arrayOf("application/json", "*/*"))
+            },
+            onOpenSavedProject = viewModel::loadProject,
+            onDeleteCurrentProject = viewModel::deleteCurrentProject,
+            onWipeAllProjects = viewModel::wipeAllLocalProjects,
+        )
+    }
+
     if (state.showStartLauncher && state.activeDestination == AppDestination.LIBRARY) {
         Box(modifier = Modifier.fillMaxSize()) {
             StartLauncherScreen(
@@ -502,6 +592,10 @@ fun DialogueLensScreen(
                 },
                 onLaunchPreparedProject = viewModel::launchPreparedProject,
                 onExportSavedProjectSubtitles = { proj -> subtitleExportProject = proj },
+                backgroundPrep = state.backgroundPrep,
+                onResumeBackgroundPrep = viewModel::resumeBackgroundPrepProject,
+                hasConfiguredAiKey = state.apiKeySnapshot.hasGeminiKey || state.apiKeySnapshot.hasOpenAiKey,
+                onOpenAiKeysSettings = { showPrivacySheet = true },
             )
             if (!state.hasCompletedOnboarding) {
                 FirstTimeOnboardingOverlay(
@@ -532,6 +626,7 @@ fun DialogueLensScreen(
             onScoutSniffedMediaStream = viewModel::onWebStreamSniffedMediaStream,
             onScoutAudioSlice = viewModel::onScoutWebStreamAudioSlice,
             onScoutNavChanged = viewModel::onScoutWebNavChanged,
+            onScoutPlaybackDiagnostic = { code -> viewModel.onWebStreamPlaybackDiagnostic(true, code) },
             onScoutBack = viewModel::scoutWebGoBack,
             onScoutForward = viewModel::scoutWebGoForward,
             onScoutRefresh = viewModel::scoutWebRefresh,
@@ -637,12 +732,14 @@ fun DialogueLensScreen(
                 onScoutWebNavChanged = viewModel::onScoutWebNavChanged,
                 scoutSessionHolder = scoutSessionHolder,
                 youtubeSessionHolder = youtubeSessionHolder,
+                viewerWebStreamSessionHolder = viewerWebStreamSessionHolder,
                 showScoutBrowserModal = state.showScoutBrowserModal,
                 onScoutYouTubePlaybackState = viewModel::onScoutYouTubePlaybackState,
                 onScoutWebStreamPlaybackState = viewModel::onScoutWebStreamPlaybackState,
                 onScoutWebStreamDirectMediaUrl = viewModel::onScoutWebStreamDirectMediaUrl,
                 onWebStreamSniffedMediaStream = viewModel::onWebStreamSniffedMediaStream,
                 onScoutWebStreamAudioSlice = viewModel::onScoutWebStreamAudioSlice,
+                onWebStreamPlaybackDiagnostic = viewModel::onWebStreamPlaybackDiagnostic,
                 onTapBalloon = { eventId -> viewModel.openQuickSpeakerPicker(eventId) },
                 onTapFaceTrack = viewModel::assignActiveDialogueToFaceTrack,
                 onDragBalloonAnchor = viewModel::overrideBalloonAnchor,
@@ -673,6 +770,8 @@ fun DialogueLensScreen(
                 onViewportOrFontScaleChanged = viewModel::onViewportOrFontScaleChanged,
                 measurementEpoch = state.measurementEpoch,
                 readinessSnapshot = state.readinessSnapshot,
+                backgroundPrep = state.backgroundPrep,
+                onContinueInBackground = viewModel::moveCurrentPrepToBackground,
                 onRetryBuffering = viewModel::retryBufferingReadiness,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -720,6 +819,31 @@ fun DialogueLensScreen(
                             )
                         }
                     }
+                    if (PlaybackCaptureTarget.supports(state.project.videoSource.kind)) {
+                        val capActive = state.playbackCaptureState.isCaptureActive
+                        IconButton(
+                            onClick = {
+                                if (capActive) {
+                                    viewModel.stopAudioPlaybackCapture()
+                                } else {
+                                    viewModel.openAudioCaptureConsentSheet()
+                                }
+                            },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (capActive) LensMint.copy(alpha = 0.28f) else CinemaObsidian.copy(alpha = 0.72f)
+                                )
+                                .testTag("theater_audio_capture_button"),
+                        ) {
+                            Icon(
+                                imageVector = if (capActive) Icons.Filled.Stop else Icons.Filled.GraphicEq,
+                                contentDescription = if (capActive) "Stop live audio capture" else "Start live audio capture",
+                                tint = if (capActive) LensMint else Color.White,
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = viewModel::togglePlayPause,
                         modifier = Modifier
@@ -731,6 +855,20 @@ fun DialogueLensScreen(
                             imageVector = if (state.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                             contentDescription = if (state.isPlaying) "Pause" else "Play",
                             tint = Color.White,
+                        )
+                    }
+                    IconButton(
+                        onClick = viewModel::stopSessionAndGenerateDiagnosticReport,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF3A1E24).copy(alpha = 0.88f))
+                            .testTag("theater_stop_and_diagnose_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Stop,
+                            contentDescription = "Stop session and create diagnostic report",
+                            tint = Color(0xFFFB7185),
                         )
                     }
                     IconButton(
@@ -996,6 +1134,10 @@ fun DialogueLensScreen(
                                 onLaunchPreparedProject = viewModel::launchPreparedProject,
                                 onExportSavedProjectSubtitles = { proj -> subtitleExportProject = proj },
                                 embeddedInNavigation = true,
+                                backgroundPrep = state.backgroundPrep,
+                                onResumeBackgroundPrep = viewModel::resumeBackgroundPrepProject,
+                                hasConfiguredAiKey = state.apiKeySnapshot.hasGeminiKey || state.apiKeySnapshot.hasOpenAiKey,
+                                onOpenAiKeysSettings = { showPrivacySheet = true },
                             )
                         }
 
@@ -1173,12 +1315,14 @@ fun DialogueLensScreen(
                                             onScoutWebNavChanged = viewModel::onScoutWebNavChanged,
                                             scoutSessionHolder = scoutSessionHolder,
                                             youtubeSessionHolder = youtubeSessionHolder,
+                viewerWebStreamSessionHolder = viewerWebStreamSessionHolder,
                                             showScoutBrowserModal = state.showScoutBrowserModal,
                                             onScoutYouTubePlaybackState = viewModel::onScoutYouTubePlaybackState,
                                             onScoutWebStreamPlaybackState = viewModel::onScoutWebStreamPlaybackState,
                                             onScoutWebStreamDirectMediaUrl = viewModel::onScoutWebStreamDirectMediaUrl,
                                             onWebStreamSniffedMediaStream = viewModel::onWebStreamSniffedMediaStream,
                                             onScoutWebStreamAudioSlice = viewModel::onScoutWebStreamAudioSlice,
+                                            onWebStreamPlaybackDiagnostic = viewModel::onWebStreamPlaybackDiagnostic,
                                             onTapBalloon = { eventId -> viewModel.openQuickSpeakerPicker(eventId) },
                                             onTapFaceTrack = viewModel::assignActiveDialogueToFaceTrack,
                                             onDragBalloonAnchor = viewModel::overrideBalloonAnchor,
@@ -1207,6 +1351,8 @@ fun DialogueLensScreen(
                                             onViewportOrFontScaleChanged = viewModel::onViewportOrFontScaleChanged,
                                             measurementEpoch = state.measurementEpoch,
                                             readinessSnapshot = state.readinessSnapshot,
+                                            backgroundPrep = state.backgroundPrep,
+                                            onContinueInBackground = viewModel::moveCurrentPrepToBackground,
                                             onRetryBuffering = viewModel::retryBufferingReadiness,
                                             modifier = Modifier.weight(1f),
                                         )
@@ -1230,6 +1376,7 @@ fun DialogueLensScreen(
                                             analysisStatus = state.analysisStatus,
                                             activeChapterTitle = state.activeChapter?.title,
                                             onTogglePlayPause = viewModel::togglePlayPause,
+                                            onStopAndDiagnose = viewModel::stopSessionAndGenerateDiagnosticReport,
                                             onSeekTo = viewModel::seekTo,
                                             onScrubberPreviewStart = viewModel::onScrubberPreviewStart,
                                             onScrubberPreviewEnd = viewModel::onScrubberPreviewEnd,
@@ -1254,9 +1401,11 @@ fun DialogueLensScreen(
                                             PlaybackAudioCaptureBar(
                                                 captureState = state.playbackCaptureState,
                                                 isPlayerMuted = state.isMuted,
+                                                hasAiKey = state.apiKeySnapshot.hasGeminiKey || state.apiKeySnapshot.hasOpenAiKey || state.quotaSaverMode == QuotaSaverMode.ZERO_CLOUD,
                                                 onStartCapture = viewModel::openAudioCaptureConsentSheet,
                                                 onStopCapture = viewModel::stopAudioPlaybackCapture,
                                                 onUnmutePlayer = viewModel::toggleMute,
+                                                onOpenAiKeys = { showPrivacySheet = true },
                                                 onOpenProofDiagnostics = {
                                                     inspectorTabRequest = InspectorTab.DIAGNOSTICS
                                                 },
@@ -1410,12 +1559,14 @@ fun DialogueLensScreen(
                                         onScoutWebNavChanged = viewModel::onScoutWebNavChanged,
                                         scoutSessionHolder = scoutSessionHolder,
                                         youtubeSessionHolder = youtubeSessionHolder,
+                viewerWebStreamSessionHolder = viewerWebStreamSessionHolder,
                                         showScoutBrowserModal = state.showScoutBrowserModal,
                                         onScoutYouTubePlaybackState = viewModel::onScoutYouTubePlaybackState,
                                         onScoutWebStreamPlaybackState = viewModel::onScoutWebStreamPlaybackState,
                                         onScoutWebStreamDirectMediaUrl = viewModel::onScoutWebStreamDirectMediaUrl,
                                         onWebStreamSniffedMediaStream = viewModel::onWebStreamSniffedMediaStream,
                                         onScoutWebStreamAudioSlice = viewModel::onScoutWebStreamAudioSlice,
+                                        onWebStreamPlaybackDiagnostic = viewModel::onWebStreamPlaybackDiagnostic,
                                         onTapBalloon = { eventId -> viewModel.openQuickSpeakerPicker(eventId) },
                                         onTapFaceTrack = viewModel::assignActiveDialogueToFaceTrack,
                                         onDragBalloonAnchor = viewModel::overrideBalloonAnchor,
@@ -1445,6 +1596,8 @@ fun DialogueLensScreen(
                                         onViewportOrFontScaleChanged = viewModel::onViewportOrFontScaleChanged,
                                         measurementEpoch = state.measurementEpoch,
                                         readinessSnapshot = state.readinessSnapshot,
+                                        backgroundPrep = state.backgroundPrep,
+                                        onContinueInBackground = viewModel::moveCurrentPrepToBackground,
                                         onRetryBuffering = viewModel::retryBufferingReadiness,
                                     )
 
@@ -1467,6 +1620,7 @@ fun DialogueLensScreen(
                                         analysisStatus = state.analysisStatus,
                                         activeChapterTitle = state.activeChapter?.title,
                                         onTogglePlayPause = viewModel::togglePlayPause,
+                                        onStopAndDiagnose = viewModel::stopSessionAndGenerateDiagnosticReport,
                                         onSeekTo = viewModel::seekTo,
                                         onScrubberPreviewStart = viewModel::onScrubberPreviewStart,
                                         onScrubberPreviewEnd = viewModel::onScrubberPreviewEnd,
@@ -1493,9 +1647,11 @@ fun DialogueLensScreen(
                                         PlaybackAudioCaptureBar(
                                             captureState = state.playbackCaptureState,
                                             isPlayerMuted = state.isMuted,
+                                            hasAiKey = state.apiKeySnapshot.hasGeminiKey || state.apiKeySnapshot.hasOpenAiKey || state.quotaSaverMode == QuotaSaverMode.ZERO_CLOUD,
                                             onStartCapture = viewModel::openAudioCaptureConsentSheet,
                                             onStopCapture = viewModel::stopAudioPlaybackCapture,
                                             onUnmutePlayer = viewModel::toggleMute,
+                                            onOpenAiKeys = { showPrivacySheet = true },
                                             onOpenProofDiagnostics = {
                                                 inspectorTabRequest = InspectorTab.DIAGNOSTICS
                                                 viewModel.selectDestination(AppDestination.STUDIO)
@@ -1689,68 +1845,6 @@ fun DialogueLensScreen(
         )
     }
 
-    if (showPrivacySheet) {
-        ProjectAndPrivacySheet(
-            currentProject = state.project,
-            savedProjects = state.savedProjects,
-            exportProgress = state.exportProgress,
-            openAiFallbackEnabled = state.openAiFallbackEnabled,
-            openAiBackendUrl = state.openAiBackendUrl,
-            openAiSpendingCapUsd = state.openAiSpendingCapUsd,
-            openAiSpentUsd = state.openAiSpentUsd,
-            openAiBackendConfigured = state.openAiBackendConfigured,
-            openAiCapReached = state.openAiCapReached,
-            openAiFallbackStatusMessage = state.openAiFallbackStatusMessage,
-            onUpdateOpenAiBackendUrl = viewModel::updateOpenAiBackendUrl,
-            onUpdateOpenAiSpendingCapUsd = viewModel::updateOpenAiSpendingCapUsd,
-            onRequestEnableOpenAiFallback = viewModel::requestEnableOpenAiFallback,
-            onDisableOpenAiFallback = viewModel::disableOpenAiFallback,
-            onRefreshOpenAiStatus = viewModel::refreshOpenAiBackendStatus,
-            onDismiss = { showPrivacySheet = false },
-            onExportProjectJson = {
-                val safeName = state.project.title.replace(Regex("[^A-Za-z0-9_-]"), "_").take(24)
-                exportJsonLauncher.launch("${safeName}.dlens.json")
-            },
-            onExportSrt = {
-                launchSafSubtitleExport(
-                    project = state.project,
-                    format = SubtitleParser.SubtitleExportFormat.SRT,
-                    includeSpeakerPrefixes = true,
-                    translationMode = state.project.translationMode,
-                )
-            },
-            onExportVtt = {
-                launchSafSubtitleExport(
-                    project = state.project,
-                    format = SubtitleParser.SubtitleExportFormat.VTT,
-                    includeSpeakerPrefixes = true,
-                    translationMode = state.project.translationMode,
-                )
-            },
-            onExportAss = {
-                launchSafSubtitleExport(
-                    project = state.project,
-                    format = SubtitleParser.SubtitleExportFormat.ASS,
-                    includeSpeakerPrefixes = true,
-                    translationMode = state.project.translationMode,
-                )
-            },
-            onOpenSubtitleExportOptions = {
-                subtitleExportProject = state.project
-            },
-            onExportBurnedMp4 = {
-                val safeName = state.project.title.replace(Regex("[^A-Za-z0-9_-]"), "_").take(24)
-                exportMp4Launcher.launch("${safeName}_dialoguelens.mp4")
-            },
-            onImportProjectJson = {
-                importJsonLauncher.launch(arrayOf("application/json", "*/*"))
-            },
-            onOpenSavedProject = viewModel::loadProject,
-            onDeleteCurrentProject = viewModel::deleteCurrentProject,
-            onWipeAllProjects = viewModel::wipeAllLocalProjects,
-        )
-    }
-
     if (state.showOpenAiFallbackConfirmDialog) {
         AlertDialog(
             onDismissRequest = viewModel::dismissOpenAiFallbackConfirmDialog,
@@ -1816,6 +1910,28 @@ fun DialogueLensScreen(
                     beginAudioCaptureConsentFlow()
                 }
             },
+        )
+    }
+
+    state.activeDiagnosticReport?.let { report ->
+        SessionDiagnosticReportSheet(
+            report = report,
+            onCopyReport = {
+                val cm = context.getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("DialogueLens Session Diagnostics", report.fullReportText))
+                viewModel.notifyDiagnosticsCopied()
+            },
+            onShareReport = {
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "DialogueLens Stop & Diagnose Report")
+                    putExtra(Intent.EXTRA_TEXT, report.fullReportText)
+                }
+                runCatching {
+                    context.startActivity(Intent.createChooser(sendIntent, "Share Diagnostic Report"))
+                }
+            },
+            onDismiss = viewModel::dismissDiagnosticReportSheet,
         )
     }
 }
@@ -2468,19 +2584,25 @@ private fun StatusBannerStrip(
 private fun PlaybackAudioCaptureBar(
     captureState: PlaybackCaptureState,
     isPlayerMuted: Boolean,
+    hasAiKey: Boolean = true,
     onStartCapture: () -> Unit,
     onStopCapture: () -> Unit,
     onUnmutePlayer: () -> Unit,
+    onOpenAiKeys: () -> Unit = {},
     onOpenProofDiagnostics: () -> Unit,
 ) {
+    val hasErrorNote = !captureState.latestErrorNote.isNullOrBlank()
     val accent = when {
         captureState.isCaptureActive && isPlayerMuted -> WarmAmber
+        !hasAiKey -> WarmAmber
+        captureState.isTranscribingSlice -> LensSky
         captureState.status == PlaybackCaptureStatus.LISTENING -> LensMint
         captureState.status == PlaybackCaptureStatus.SILENT_WARNING ||
             captureState.status == PlaybackCaptureStatus.PAUSED_OR_AD -> WarmAmber
         captureState.status == PlaybackCaptureStatus.PERMISSION_DENIED ||
             captureState.status == PlaybackCaptureStatus.ERROR ||
-            captureState.status == PlaybackCaptureStatus.REVOKED -> LensAmber
+            captureState.status == PlaybackCaptureStatus.REVOKED ||
+            hasErrorNote -> LensAmber
         else -> LensSky
     }
     Surface(
@@ -2510,32 +2632,53 @@ private fun PlaybackAudioCaptureBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(accent)
-                    )
+                    if (captureState.isTranscribingSlice) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.8.dp,
+                            color = accent,
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(accent)
+                        )
+                    }
                     Column {
                         Text(
-                            text = if (captureState.isCaptureActive && isPlayerMuted) {
-                                stringResource(R.string.capture_muted_banner_title)
-                            } else if (captureState.verifiedSliceCount > 0 && !captureState.isCaptureActive) {
-                                "${captureState.verifiedSliceCount} WAV slice(s) · ${captureState.statusMessage}"
-                            } else {
-                                captureState.statusMessage
+                            text = when {
+                                captureState.isCaptureActive && isPlayerMuted ->
+                                    stringResource(R.string.capture_muted_banner_title)
+                                captureState.isTranscribingSlice ->
+                                    "Translating captured audio into manga bubbles…"
+                                captureState.verifiedSliceCount > 0 && !captureState.isCaptureActive ->
+                                    "${captureState.verifiedSliceCount} audio slice(s) · ${captureState.statusMessage}"
+                                else -> captureState.statusMessage
                             },
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = accent,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (captureState.latestArtifact != null) {
+                        val latest = captureState.latestArtifact
+                        val subline = when {
+                            !hasAiKey -> "Add a Gemini or OpenAI API key to translate captured audio"
+                            hasErrorNote -> captureState.latestErrorNote.orEmpty()
+                            latest != null && latest.englishCueLines.isNotEmpty() ->
+                                "Live bubbles · ${latest.englishCueLines.size} line(s) · ${latest.stageMetrics.providerLabel.ifBlank { "AI" }}"
+                            latest != null ->
+                                "Last WAV ${latest.wavByteCount / 1024}KB · sha:${latest.sha256Prefix}"
+                            else -> null
+                        }
+                        if (!subline.isNullOrBlank()) {
                             Text(
-                                text = "Last WAV ${captureState.latestArtifact.wavByteCount / 1024}KB · sha:${captureState.latestArtifact.sha256Prefix}",
+                                text = subline,
                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = if (!hasAiKey || hasErrorNote) WarmAmber else MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -2545,6 +2688,17 @@ private fun PlaybackAudioCaptureBar(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    if (!hasAiKey) {
+                        OutlinedButton(
+                            onClick = onOpenAiKeys,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("watch_capture_add_ai_key_button"),
+                        ) {
+                            Text("AI Key", fontSize = 11.5.sp)
+                        }
+                    }
                     if (captureState.isCaptureActive && isPlayerMuted) {
                         OutlinedButton(
                             onClick = onUnmutePlayer,
@@ -2699,3 +2853,171 @@ private fun AudioCaptureConsentSheet(
         }
     }
 }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SessionDiagnosticReportSheet(
+    report: com.example.domain.diagnostics.SessionDiagnosticReport,
+    onCopyReport: () -> Unit,
+    onShareReport: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var copiedFeedback by remember(report.generatedAtEpochMs) { mutableStateOf(false) }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = CinemaSurface,
+        modifier = Modifier.testTag("session_diagnostic_report_sheet"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp, vertical = 8.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Session Stopped · Diagnostic Report",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "${report.eventCount} tracked events · ${com.example.data.subtitle.SubtitleParser.formatCompactTime(report.sessionDurationMs)} recorded · keys redacted",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("diagnostic_report_close_button"),
+                ) {
+                    Text("Close")
+                }
+            }
+
+            // Primary 1-tap Copy & Share action row right at the top so user doesn't have to scroll
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = {
+                        onCopyReport()
+                        copiedFeedback = true
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("diagnostic_report_copy_button"),
+                ) {
+                    Text(if (copiedFeedback) "Copied to Clipboard!" else "Copy Full Report")
+                }
+                OutlinedButton(
+                    onClick = onShareReport,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("diagnostic_report_share_button"),
+                ) {
+                    Text("Share")
+                }
+            }
+
+            // Automated Findings Summary
+            Text(
+                text = "What Worked & What Didn't",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                report.findings.forEach { finding ->
+                    val (badge, accent) = when (finding.severity) {
+                        com.example.domain.diagnostics.FindingSeverity.OK -> "OK" to LensMint
+                        com.example.domain.diagnostics.FindingSeverity.WARN -> "WARN" to WarmAmber
+                        com.example.domain.diagnostics.FindingSeverity.FAIL -> "FAIL" to Color(0xFFFB7185)
+                    }
+                    Surface(
+                        color = accent.copy(alpha = 0.10f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.42f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Surface(
+                                color = accent.copy(alpha = 0.22f),
+                                shape = RoundedCornerShape(6.dp),
+                            ) {
+                                Text(
+                                    text = badge,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp,
+                                    ),
+                                    color = accent,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = finding.area,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = finding.summary,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Raw Report Preview
+            Text(
+                text = "Full Diagnostic Log (Copy & Paste into Chat)",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Surface(
+                color = CinemaObsidian,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(220.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(10.dp),
+                ) {
+                    Text(
+                        text = report.fullReportText,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                            fontSize = 10.5.sp,
+                            lineHeight = 14.sp,
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f),
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+    }
+}
+

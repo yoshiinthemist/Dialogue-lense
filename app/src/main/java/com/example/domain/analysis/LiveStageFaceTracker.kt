@@ -69,9 +69,19 @@ class LiveStageFaceTracker {
         .setMinFaceSize(0.032f)
         .build()
 
-    private val detector by lazy { FaceDetection.getClient(options) }
+    private var detectorInitialized = false
+    private val detector by lazy {
+        detectorInitialized = true
+        FaceDetection.getClient(options)
+    }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val captureBusy = AtomicBoolean(false)
+
+    fun close() {
+        if (detectorInitialized) {
+            runCatching { detector.close() }
+        }
+    }
 
     @Volatile
     private var previousLumaGrid: FloatArray? = null
@@ -123,6 +133,7 @@ class LiveStageFaceTracker {
         if (!captureBusy.compareAndSet(false, true)) return null
 
         var capturedBitmap: Bitmap? = null
+        var asyncNativeInFlight = false
         return try {
             val window = findWindow(hostView.context) ?: return null
             val srcRect = Rect(
@@ -139,7 +150,9 @@ class LiveStageFaceTracker {
             val bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
             capturedBitmap = bitmap
 
+            asyncNativeInFlight = true
             val copySuccess = requestWindowPixelCopy(window, srcRect, bitmap)
+            asyncNativeInFlight = false
             if (!copySuccess) return null
 
             val lumaGrid = computeLumaGrid(bitmap, overlayExclusionRects)
@@ -147,7 +160,10 @@ class LiveStageFaceTracker {
             val lumaAverage = if (unmaskedValues.isNotEmpty()) unmaskedValues.average().toFloat() else 0.5f
 
             // Detector failure returns null — NEVER treat a detector error as a successful observation of 0 faces!
-            val faces = detectFacesOnBitmap(bitmap) ?: return null
+            asyncNativeInFlight = true
+            val faces = detectFacesOnBitmap(bitmap)
+            asyncNativeInFlight = false
+            if (faces == null) return null
             val w = bitmap.width.toFloat().coerceAtLeast(1f)
             val h = bitmap.height.toFloat().coerceAtLeast(1f)
             val nowMs = System.currentTimeMillis()
@@ -225,10 +241,14 @@ class LiveStageFaceTracker {
                 emptyFrameConsecutiveCount = consecutiveEmptyFrames,
                 observationSeq = seq,
             )
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             null
         } finally {
-            runCatching { capturedBitmap?.recycle() }
+            if (!asyncNativeInFlight) {
+                runCatching { capturedBitmap?.recycle() }
+            }
             captureBusy.set(false)
         }
     }

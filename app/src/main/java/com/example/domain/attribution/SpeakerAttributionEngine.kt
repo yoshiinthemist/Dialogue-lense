@@ -35,13 +35,19 @@ class SpeakerAttributionEngine {
         val maxHintIdx = turnHints.values
             .mapNotNull { hint ->
                 val ch = hint.suggestedSpeakerSlot.trim().uppercase().firstOrNull()
-                if (ch != null && ch in 'A'..'H') (ch - 'A') else null
+                if (ch != null && ch in 'A'..'L') (ch - 'A') else null
             }
             .maxOrNull() ?: 1
-        while (speakers.size <= maxHintIdx && speakers.size < 8) {
+        while (speakers.size <= maxHintIdx && speakers.size < 12) {
             val idx = speakers.size
             val letter = ('A' + idx)
-            speakers.add(Speaker(id = "spk_${letter.lowercaseChar()}", defaultLabel = "Speaker $letter", accentIndex = idx))
+            speakers.add(
+                Speaker(
+                    id = "spk_${letter.lowercaseChar()}",
+                    defaultLabel = "Speaker $letter",
+                    accentIndex = idx % SpeakerColorOrder.PALETTE_SIZE,
+                )
+            )
         }
 
         val sortedBoundaries = sceneBoundaryMs.filter { it > 0L }.distinct().sorted()
@@ -165,7 +171,9 @@ class SpeakerAttributionEngine {
                             )
                         )
                     }
-                    val directSpeaker = speakers[aiExplicitSlotIndex]
+                    val updatedDirectSpeaker = updateSpeakerVoiceCentroid(speakers[aiExplicitSlotIndex], event.audioFeatures)
+                    speakers[aiExplicitSlotIndex] = updatedDirectSpeaker
+                    event.audioFeatures?.voiceClusterId?.let { cid -> clusterToSpeaker[cid] = updatedDirectSpeaker.id }
                     val placement = when {
                         event.dialogueType != DialogueType.SPOKEN -> PlacementMode.EDGE_DOCKED
                         hasScoutSpatialAnchor -> PlacementMode.AUTO
@@ -173,7 +181,7 @@ class SpeakerAttributionEngine {
                     }
                     val updatedEvt = event.copy(
                         shotId = shotId,
-                        speakerId = directSpeaker.id,
+                        speakerId = updatedDirectSpeaker.id,
                         speakerConfidence = event.speakerConfidence.coerceIn(0.80f, 0.94f),
                         faceTrackId = null,
                         faceConfidence = if (hasScoutSpatialAnchor) event.faceConfidence.coerceAtLeast(0.78f) else 0f,

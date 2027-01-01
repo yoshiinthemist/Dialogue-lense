@@ -105,7 +105,8 @@ class YouTubeSessionHolder {
     internal var iframeRetryCount: Int = 0
     internal var recoveryGeneration by mutableStateOf(0)
     internal val recoveryTimestampsMs = mutableListOf<Long>()
-    internal val seenTimedTextUrls = mutableSetOf<String>()
+    internal val seenTimedTextUrls: MutableSet<String> =
+        java.util.Collections.synchronizedSet(mutableSetOf())
     internal var currentContainer: FrameLayout? = null
     internal var pendingRecoveryRunnable: Runnable? = null
     internal var pendingDetachPauseRunnable: Runnable? = null
@@ -123,7 +124,7 @@ class YouTubeSessionHolder {
     internal var latestIsPlaying: Boolean = false
     internal var isScoutInstance: Boolean = false
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    internal val mainHandler = Handler(Looper.getMainLooper())
 
     internal fun cancelPendingTasks() {
         pendingRecoveryRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -211,7 +212,7 @@ fun YouTubeEmbeddedPlayer(
     holder.latestIsPlaying = isPlaying
     holder.isScoutInstance = isScoutInstance
 
-    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val mainHandler = holder.mainHandler
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -542,7 +543,7 @@ private fun attachYouTubeWebViewToContainer(
     holder: YouTubeSessionHolder,
 ) {
     holder.pendingDetachPauseRunnable?.let {
-        Handler(Looper.getMainLooper()).removeCallbacks(it)
+        holder.mainHandler.removeCallbacks(it)
     }
     holder.pendingDetachPauseRunnable = null
     val existingParent = webView.parent as? ViewGroup
